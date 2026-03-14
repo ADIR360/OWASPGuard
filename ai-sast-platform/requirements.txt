@@ -1,0 +1,46 @@
+# AI-Driven SAST Platform — Python dependencies
+# Install with: pip install -r requirements.txt
+
+# ---- Core framework -------------------------------------------------------
+fastapi>=0.110.0
+uvicorn[standard]>=0.27.0
+pydantic>=2.0.0
+
+# ---- Database -------------------------------------------------------------
+sqlalchemy>=2.0.0
+# Switch to psycopg2-binary for PostgreSQL in production:
+# psycopg2-binary>=2.9.0
+
+# ---- Scheduler ------------------------------------------------------------
+apscheduler>=3.10.0
+
+# ---- Repository fetching --------------------------------------------------
+PyGithub>=2.1.0
+python-gitlab>=4.2.0
+GitPython>=3.1.40
+
+# ---- Static analysis tools ------------------------------------------------
+semgrep>=1.60.0       # also available as: pip install semgrep
+bandit>=1.7.7
+
+# ---- ML layer (reused from OWASPGuard) ------------------------------------
+lightgbm>=4.0.0
+scikit-learn>=1.3.0
+numpy>=1.24.0
+transformers>=4.35.0   # HuggingFace (CodeBERT, etc.)
+torch>=2.1.0           # PyTorch backend for HF models
+
+# ---- AI Security Council --------------------------------------------------
+ollama>=0.1.6          # Ollama Python client (requires ollama daemon running)
+
+# ---- Threat intelligence --------------------------------------------------
+requests>=2.31.0
+
+# ---- Reporting ------------------------------------------------------------
+# reportlab>=4.0.0     # uncomment for PDF export
+jinja2>=3.1.0         # HTML report templates
+
+# ---- Utilities ------------------------------------------------------------
+python-dotenv>=1.0.0   # load .env files
+rich>=13.0.0           # pretty CLI output
+click>=8.1.0           # CLI commands

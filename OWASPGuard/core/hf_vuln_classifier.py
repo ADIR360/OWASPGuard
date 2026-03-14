@@ -1,13 +1,16 @@
 """
 Hugging Face based vulnerability classifier.
 
-Integrates pretrained models like:
-- mahdin70/unixcoder-code-vulnerability-detector
-- mahdin70/codebert-devign-code-vulnerability-detector
+Model waterfall (tried in order until one loads):
+  1. mrm8488/codebert-base-finetuned-detect-insecure-code
+        — Fine-tuned on Python/JS insecure code; best fit for our use-case.
+  2. mahdin70/unixcoder-code-vulnerability-detector
+        — UnixCoder fine-tuned on Devign (C/C++), useful cross-language signal.
+  3. mahdin70/codebert-devign-code-vulnerability-detector
+        — CodeBERT on Devign; final fallback.
 
-These models are primarily trained on C/C++ (DetectVul/Devign),
-but we expose a generic interface so they can be used as an
-additional confidence signal alongside rule-based scanners.
+If all models fail to load the classifier is disabled and downstream
+code falls through to LightGBM / heuristic.
 """
 
 from typing import Tuple, Dict, Optional
@@ -33,10 +36,11 @@ class HfVulnerabilityClassifier:
         predict(code_snippet, context) -> (is_vuln: bool, confidence: float)
     """
 
-    # Default models suggested by the user (C/C++ focused)
+    # Model waterfall: Python/JS-trained first, C/C++ models as fallbacks.
     DEFAULT_MODELS = [
-        "mahdin70/unixcoder-code-vulnerability-detector",
-        "mahdin70/codebert-devign-code-vulnerability-detector",
+        "mrm8488/codebert-base-finetuned-detect-insecure-code",  # Python/JS fine-tune
+        "mahdin70/unixcoder-code-vulnerability-detector",          # C/C++ fallback 1
+        "mahdin70/codebert-devign-code-vulnerability-detector",    # C/C++ fallback 2
     ]
 
     def __init__(
@@ -44,36 +48,45 @@ class HfVulnerabilityClassifier:
         model_name: Optional[str] = None,
         use_cuda: bool = False,
     ):
-        self.model_name = model_name or self.DEFAULT_MODELS[0]
+        # If a specific model is requested, only try that one.
+        self._candidate_models = [model_name] if model_name else list(self.DEFAULT_MODELS)
+        self.model_name: Optional[str] = None
         self.use_cuda = use_cuda and HF_AVAILABLE and torch.cuda.is_available()
         self.tokenizer = None
         self.model = None
 
         if HF_AVAILABLE:
+            self._load_best_model()
+
+    def _load_best_model(self) -> None:
+        """Try each candidate model in order; use the first that loads."""
+        for candidate in self._candidate_models:
             try:
-                self._load_model()
-            except Exception:
-                # If anything goes wrong, we simply stay in "disabled" mode
-                self.tokenizer = None
-                self.model = None
+                self._load_model(candidate)
+                self.model_name = candidate
+                print(f"[ML] HF model loaded: {candidate}")
+                return
+            except Exception as exc:
+                print(f"[ML] Could not load {candidate}: {exc}")
+        # All models failed — stay disabled
+        print("[ML] All HF models failed to load; falling back to LightGBM/heuristic.")
 
-    def _load_model(self) -> None:
-        """Load tokenizer and model from Hugging Face."""
-        # trust_remote_code=False for safety
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            self.model_name,
+    def _load_model(self, model_name: str) -> None:
+        """Load tokenizer and model from Hugging Face (raises on failure)."""
+        tokenizer = AutoTokenizer.from_pretrained(  # type: ignore
+            model_name,
             trust_remote_code=False,
         )
-        self.model = AutoModelForSequenceClassification.from_pretrained(
-            self.model_name,
+        model = AutoModelForSequenceClassification.from_pretrained(  # type: ignore
+            model_name,
             trust_remote_code=False,
         )
-
         if self.use_cuda:
-            self.model.to("cuda")  # type: ignore
-
-        # Put model in eval mode
-        self.model.eval()  # type: ignore
+            model.to("cuda")  # type: ignore
+        model.eval()  # type: ignore
+        # Only assign if everything succeeded
+        self.tokenizer = tokenizer
+        self.model = model
 
     @property
     def is_ready(self) -> bool:

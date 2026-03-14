@@ -11,7 +11,7 @@ function getApiBase() {
 
 const runScan = async (apiBase, options) => {
   const base = apiBase || getApiBase()
-  const { mode, projectPath, repoUrl, branch, languages, maxWorkers, useOnlineCve } = options
+  const { mode, projectPath, repoUrl, branch, githubToken, languages, maxWorkers, useOnlineCve } = options
 
   const payload = {
     languages: languages || ['python', 'javascript'],
@@ -24,6 +24,8 @@ const runScan = async (apiBase, options) => {
     url = `${base}/scan/github`
     payload.repo_url = repoUrl.trim()
     if (branch) payload.branch = branch.trim()
+    // Forward token if provided (never required — public repos work without it)
+    if (githubToken && githubToken.trim()) payload.github_token = githubToken.trim()
   } else if (projectPath) {
     payload.project_path = projectPath.trim()
   } else {

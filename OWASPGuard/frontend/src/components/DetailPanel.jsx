@@ -53,6 +53,26 @@ export function DetailPanel({ finding }) {
             </span>
           </div>
         )}
+        {finding.ai_verdict && (
+          <>
+            <div className="detail-row">
+              <span className="label">AI Verdict</span>
+              <span className={`badge severity-${
+                finding.ai_verdict === 'TRUE_POSITIVE' ? 'high' :
+                finding.ai_verdict === 'FALSE_POSITIVE' ? 'info' : 'medium'
+              }`}>
+                {finding.ai_verdict.replace('_', ' ')}
+                {finding.ai_confidence != null && ` (${(finding.ai_confidence * 100).toFixed(0)}%)`}
+              </span>
+            </div>
+            {finding.ai_reasoning && (
+              <div className="detail-block">
+                <span className="label">AI Reasoning</span>
+                <pre className="remediation">{finding.ai_reasoning}</pre>
+              </div>
+            )}
+          </>
+        )}
         {finding.cve_id && (
           <>
             <div className="detail-row">

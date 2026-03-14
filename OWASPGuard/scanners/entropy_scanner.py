@@ -22,13 +22,30 @@ class EntropyScanner:
     MIN_ENTROPY = 4.5  # Threshold for high entropy
     MIN_LENGTH = 16
     MAX_LENGTH = 200
-    
-    # Common variable names that might contain secrets
+
+    # Common variable names that contain secrets
     SECRET_KEYWORDS = {
         'password', 'passwd', 'pwd', 'secret', 'token', 'api_key',
         'apikey', 'access_key', 'private_key', 'auth', 'credential',
-        'aws_key', 'aws_secret', 'api_secret', 'client_secret'
+        'aws_key', 'aws_secret', 'api_secret', 'client_secret',
+        'bearer', 'signing_key', 'encryption_key', 'auth_token',
     }
+
+    # Patterns that are high-entropy but NOT secrets — suppress these
+    _FP_PATTERNS = [
+        # UUID v4
+        re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$', re.I),
+        # SHA-256 / SHA-1 / MD5 hex digest (no variable assignment with secret keyword)
+        re.compile(r'^[0-9a-f]{32,64}$', re.I),
+        # HTTP/HTTPS URLs
+        re.compile(r'^https?://'),
+        # File paths
+        re.compile(r'^(/[\w./-]+)+$'),
+        # Pure whitespace-padded base64 with no alpha variation (e.g. AAAAAAA==)
+        re.compile(r'^A{10,}[A-Za-z0-9+/]*={0,2}$'),
+        # Long plain-English sentences (low variety)
+        re.compile(r'^[a-z ]{30,}$', re.I),
+    ]
     
     def calculate_entropy(self, data: str) -> float:
         """
@@ -58,40 +75,45 @@ class EntropyScanner:
         
         return entropy
     
+    def _is_false_positive(self, value: str) -> bool:
+        """Return True if value matches a known high-entropy-but-benign pattern."""
+        for pattern in self._FP_PATTERNS:
+            if pattern.search(value):
+                return True
+        return False
+
     def scan_string(self, value: str, var_name: str = '') -> Dict:
         """
-        Check if string is likely a secret based on entropy
-        
-        Args:
-            value: String value to check
-            var_name: Variable name (for context)
-        
+        Check if string is likely a secret based on entropy.
+
         Returns:
             Finding dict if secret detected, None otherwise
         """
-        # Skip if too short or too long
         if len(value) < self.MIN_LENGTH or len(value) > self.MAX_LENGTH:
             return None
-        
-        # Calculate entropy
+
+        # Skip known benign high-entropy patterns
+        if self._is_false_positive(value):
+            return None
+
         entropy = self.calculate_entropy(value)
-        
-        # Check if high entropy
         if entropy < self.MIN_ENTROPY:
             return None
-        
-        # Additional checks
+
         is_hex = bool(re.match(r'^[0-9a-fA-F]+$', value))
         is_base64 = bool(re.match(r'^[A-Za-z0-9+/]+=*$', value))
         has_secret_keyword = any(kw in var_name.lower() for kw in self.SECRET_KEYWORDS)
-        
-        # Calculate confidence
+
+        # Require BOTH high entropy + secret keyword to flag as HIGH.
+        # Entropy-only match → MEDIUM (lower false-positive risk).
+        if not has_secret_keyword and entropy < 5.5:
+            return None  # Drop very marginal hits with no keyword context
+
+        severity = 'HIGH' if has_secret_keyword else 'MEDIUM'
         confidence = min(0.95, entropy / 8.0)
-        
         if has_secret_keyword:
             confidence = min(0.99, confidence + 0.2)
-        
-        # Determine secret type
+
         secret_type = 'unknown'
         if 'api' in var_name.lower() or 'key' in var_name.lower():
             secret_type = 'api_key'
@@ -101,17 +123,17 @@ class EntropyScanner:
             secret_type = 'password'
         elif 'secret' in var_name.lower():
             secret_type = 'secret'
-        
+
         return {
             'type': 'high_entropy_secret',
-            'severity': 'HIGH',
+            'severity': severity,
             'value': value[:20] + '...' if len(value) > 20 else value,
             'entropy': round(entropy, 2),
             'confidence': confidence,
             'is_hex': is_hex,
             'is_base64': is_base64,
             'context': var_name,
-            'secret_type': secret_type
+            'secret_type': secret_type,
         }
     
     def scan_file(self, file_path: Path) -> List[Dict]:
