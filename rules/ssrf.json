@@ -1,0 +1,30 @@
+[
+  {
+    "id": "A10-SSRF-001",
+    "language": "python",
+    "pattern": "requests\\.(get|post|put|delete)\\(.*req\\.|requests\\.(get|post|put|delete)\\(.*request\\.",
+    "severity": "HIGH",
+    "owasp": "A10",
+    "description": "SSRF vulnerability: User-controlled URL in HTTP request",
+    "recommendation": "Validate and sanitize URLs. Use allowlist for permitted domains"
+  },
+  {
+    "id": "A10-SSRF-002",
+    "language": "python",
+    "pattern": "urllib\\.(urlopen|request)\\(.*req\\.|urllib\\.(urlopen|request)\\(.*request\\.",
+    "severity": "HIGH",
+    "owasp": "A10",
+    "description": "SSRF: User input in urllib request",
+    "recommendation": "Validate URLs and block access to internal/private IP ranges"
+  },
+  {
+    "id": "A10-SSRF-003",
+    "language": "javascript",
+    "pattern": "fetch\\(.*req\\.|axios\\.(get|post)\\(.*req\\.",
+    "severity": "HIGH",
+    "owasp": "A10",
+    "description": "SSRF: User-controlled URL in fetch/axios request",
+    "recommendation": "Validate URLs against allowlist before making requests"
+  }
+]
+

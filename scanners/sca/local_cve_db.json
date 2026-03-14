@@ -1,0 +1,48 @@
+{
+  "flask": [
+    {
+      "cve_id": "CVE-2018-1000656",
+      "severity": "HIGH",
+      "description": "Flask before 0.12.3 is vulnerable to session fixation",
+      "affected_versions": ["<0.12.3"],
+      "fixed_version": "0.12.3"
+    }
+  ],
+  "django": [
+    {
+      "cve_id": "CVE-2021-33203",
+      "severity": "MEDIUM",
+      "description": "Django before 3.2.5 has a potential directory traversal vulnerability",
+      "affected_versions": ["<3.2.5"],
+      "fixed_version": "3.2.5"
+    }
+  ],
+  "requests": [
+    {
+      "cve_id": "CVE-2023-32681",
+      "severity": "MEDIUM",
+      "description": "Requests library vulnerable to credential exposure",
+      "affected_versions": ["<2.31.0"],
+      "fixed_version": "2.31.0"
+    }
+  ],
+  "express": [
+    {
+      "cve_id": "CVE-2022-24999",
+      "severity": "HIGH",
+      "description": "Express.js vulnerable to prototype pollution",
+      "affected_versions": ["<4.18.0"],
+      "fixed_version": "4.18.0"
+    }
+  ],
+  "lodash": [
+    {
+      "cve_id": "CVE-2021-23337",
+      "severity": "HIGH",
+      "description": "Lodash vulnerable to command injection",
+      "affected_versions": ["<4.17.21"],
+      "fixed_version": "4.17.21"
+    }
+  ]
+}
+

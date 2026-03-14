@@ -1,0 +1,39 @@
+[
+  {
+    "id": "A05-CONFIG-001",
+    "language": "any",
+    "pattern": "DEBUG\\s*=\\s*True|debug\\s*=\\s*true|DEBUG\\s*=\\s*1",
+    "severity": "MEDIUM",
+    "owasp": "A05",
+    "description": "Debug mode enabled in configuration",
+    "recommendation": "Disable debug mode in production: DEBUG = False"
+  },
+  {
+    "id": "A05-CONFIG-002",
+    "language": "any",
+    "pattern": "ALLOWED_HOSTS\\s*=\\s*\\[\\s*['\"]\\*['\"]",
+    "severity": "HIGH",
+    "owasp": "A05",
+    "description": "ALLOWED_HOSTS set to wildcard, allowing host header attacks",
+    "recommendation": "Set ALLOWED_HOSTS to specific domain names"
+  },
+  {
+    "id": "A05-CONFIG-003",
+    "language": "any",
+    "pattern": "SECRET_KEY\\s*=\\s*['\"][^'\"]{0,20}['\"]",
+    "severity": "CRITICAL",
+    "owasp": "A05",
+    "description": "Weak or hardcoded SECRET_KEY",
+    "recommendation": "Use strong, randomly generated secret key from environment variable"
+  },
+  {
+    "id": "A05-CONFIG-004",
+    "language": "any",
+    "pattern": "CORS_ORIGIN_ALLOW_ALL\\s*=\\s*True",
+    "severity": "MEDIUM",
+    "owasp": "A05",
+    "description": "CORS allows all origins",
+    "recommendation": "Restrict CORS to specific trusted origins"
+  }
+]
+

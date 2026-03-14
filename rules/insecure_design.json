@@ -1,0 +1,12 @@
+[
+  {
+    "id": "A04-DESIGN-001",
+    "language": "any",
+    "pattern": "def\\s+validate|function\\s+validate",
+    "severity": "LOW",
+    "owasp": "A04",
+    "description": "Missing validation layer in application design",
+    "recommendation": "Implement comprehensive input validation at application boundaries"
+  }
+]
+

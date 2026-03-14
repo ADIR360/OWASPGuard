@@ -1,0 +1,30 @@
+[
+  {
+    "id": "A07-AUTH-001",
+    "language": "python",
+    "pattern": "if\\s+password\\s*==\\s*|if\\s+pwd\\s*==\\s*",
+    "severity": "HIGH",
+    "owasp": "A07",
+    "description": "Plaintext password comparison detected",
+    "recommendation": "Use secure password hashing (bcrypt, argon2) and compare hashes"
+  },
+  {
+    "id": "A07-AUTH-002",
+    "language": "any",
+    "pattern": "len\\(password\\)\\s*<\\s*[0-9]|password\\.length\\s*<\\s*[0-9]",
+    "severity": "MEDIUM",
+    "owasp": "A07",
+    "description": "Weak password policy: Minimum length too short",
+    "recommendation": "Enforce minimum password length of at least 8 characters"
+  },
+  {
+    "id": "A07-AUTH-003",
+    "language": "any",
+    "pattern": "session\\[.password.|session\\[.token.\\]\\s*=\\s*",
+    "severity": "HIGH",
+    "owasp": "A07",
+    "description": "Password or token stored in session",
+    "recommendation": "Store only session ID in session, not credentials"
+  }
+]
+

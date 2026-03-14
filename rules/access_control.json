@@ -1,0 +1,30 @@
+[
+  {
+    "id": "A01-ACCESS-001",
+    "language": "python",
+    "pattern": "@app\\.route\\(.*\\)|@.*\\.route\\(.*\\)",
+    "severity": "HIGH",
+    "owasp": "A01",
+    "description": "Route endpoint without visible access control decorator",
+    "recommendation": "Add @login_required or role-based access control decorator"
+  },
+  {
+    "id": "A01-ACCESS-002",
+    "language": "python",
+    "pattern": "def\\s+admin|def\\s+delete|def\\s+update",
+    "severity": "MEDIUM",
+    "owasp": "A01",
+    "description": "Sensitive function without access control check",
+    "recommendation": "Add authentication and authorization checks"
+  },
+  {
+    "id": "A01-ACCESS-003",
+    "language": "javascript",
+    "pattern": "app\\.(get|post|put|delete)\\(.*['\"].*admin|app\\.(get|post|put|delete)\\(.*['\"].*delete",
+    "severity": "HIGH",
+    "owasp": "A01",
+    "description": "API endpoint without authentication middleware",
+    "recommendation": "Add authentication middleware before sensitive routes"
+  }
+]
+

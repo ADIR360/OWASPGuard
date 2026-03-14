@@ -1,0 +1,39 @@
+[
+  {
+    "id": "A02-CRYPTO-001",
+    "language": "any",
+    "pattern": "md5\\(|hashlib\\.md5|MD5",
+    "severity": "MEDIUM",
+    "owasp": "A02",
+    "description": "Weak cryptographic hash: MD5 is cryptographically broken",
+    "recommendation": "Use SHA-256, SHA-512, or bcrypt for password hashing"
+  },
+  {
+    "id": "A02-CRYPTO-002",
+    "language": "any",
+    "pattern": "sha1\\(|hashlib\\.sha1|SHA1",
+    "severity": "MEDIUM",
+    "owasp": "A02",
+    "description": "Weak cryptographic hash: SHA-1 is deprecated",
+    "recommendation": "Use SHA-256 or stronger hashing algorithms"
+  },
+  {
+    "id": "A02-CRYPTO-003",
+    "language": "any",
+    "pattern": "DES\\s|des\\s|DES\\(",
+    "severity": "HIGH",
+    "owasp": "A02",
+    "description": "Weak encryption: DES is cryptographically insecure",
+    "recommendation": "Use AES-256 or stronger encryption"
+  },
+  {
+    "id": "A02-SECRET-001",
+    "language": "any",
+    "pattern": "password\\s*=\\s*[\"'][^\"']+[\"']|pwd\\s*=\\s*[\"'][^\"']+[\"']",
+    "severity": "HIGH",
+    "owasp": "A02",
+    "description": "Hardcoded password detected",
+    "recommendation": "Store passwords in environment variables or secure secret management"
+  }
+]
+

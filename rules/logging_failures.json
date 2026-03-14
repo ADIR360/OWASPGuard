@@ -1,0 +1,21 @@
+[
+  {
+    "id": "A09-LOG-001",
+    "language": "python",
+    "pattern": "except\\s+.*:|catch\\s*\\(.*\\)\\s*\\{",
+    "severity": "MEDIUM",
+    "owasp": "A09",
+    "description": "Exception handler without logging statement",
+    "recommendation": "Add logging in exception handlers: logger.error('Error occurred', exc_info=True)"
+  },
+  {
+    "id": "A09-LOG-002",
+    "language": "any",
+    "pattern": "login|authenticate|authorize",
+    "severity": "LOW",
+    "owasp": "A09",
+    "description": "Authentication function without security logging",
+    "recommendation": "Log authentication attempts, successes, and failures for security monitoring"
+  }
+]
+

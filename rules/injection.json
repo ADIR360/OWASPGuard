@@ -1,0 +1,48 @@
+[
+  {
+    "id": "A03-SQLI-001",
+    "language": "python",
+    "pattern": "execute\\(.*\\+.*\\)|execute\\(.*%s.*\\)",
+    "severity": "HIGH",
+    "owasp": "A03",
+    "description": "SQL Injection vulnerability: String concatenation or format string in SQL execution",
+    "recommendation": "Use parameterized queries: cursor.execute('SELECT * FROM users WHERE id = %s', [user_id])"
+  },
+  {
+    "id": "A03-SQLI-002",
+    "language": "python",
+    "pattern": "query\\(.*\\+.*\\)|query\\(.*%s.*\\)",
+    "severity": "HIGH",
+    "owasp": "A03",
+    "description": "SQL Injection: Unsafe query construction",
+    "recommendation": "Use parameterized queries or ORM methods"
+  },
+  {
+    "id": "A03-CMD-001",
+    "language": "python",
+    "pattern": "os\\.system\\(.*\\+.*\\)|subprocess\\.call\\(.*\\+.*\\)",
+    "severity": "CRITICAL",
+    "owasp": "A03",
+    "description": "Command Injection: User input in system command execution",
+    "recommendation": "Use subprocess with argument list, not shell=True with string concatenation"
+  },
+  {
+    "id": "A03-XSS-001",
+    "language": "javascript",
+    "pattern": "innerHTML\\s*=\\s*.*req\\.|innerHTML\\s*=\\s*.*req\\[",
+    "severity": "HIGH",
+    "owasp": "A03",
+    "description": "XSS vulnerability: User input assigned to innerHTML",
+    "recommendation": "Use textContent or sanitize input before assigning to innerHTML"
+  },
+  {
+    "id": "A03-EVAL-001",
+    "language": "javascript",
+    "pattern": "eval\\(.*req\\.|eval\\(.*req\\[",
+    "severity": "CRITICAL",
+    "owasp": "A03",
+    "description": "Code Injection: eval() with user input",
+    "recommendation": "Avoid eval(). Use JSON.parse() or other safe alternatives"
+  }
+]
+

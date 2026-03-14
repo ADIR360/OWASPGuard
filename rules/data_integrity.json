@@ -1,0 +1,12 @@
+[
+  {
+    "id": "A08-INTEGRITY-001",
+    "language": "any",
+    "pattern": "pip\\s+install|npm\\s+install|yarn\\s+add",
+    "severity": "LOW",
+    "owasp": "A08",
+    "description": "Dependency installation without integrity verification",
+    "recommendation": "Use package lock files and verify checksums for dependencies"
+  }
+]
+
