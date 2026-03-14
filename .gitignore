@@ -36,5 +36,12 @@ scan_results.json
 # OWASPGuard local databases
 scanners/sca/*.db
 *.db
+# Cache directories
 .cve_cache/
-.cve_cache/
+gui/.cve_cache/
+
+# Runtime cache files
+.owaspguard_cache.json
+
+# Lock files (optional, remove if you want to track these)
+package-lock.json
