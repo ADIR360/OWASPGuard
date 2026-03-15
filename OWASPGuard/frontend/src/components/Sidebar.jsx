@@ -8,6 +8,7 @@ export function Sidebar({ onScan, loading, filters, onFiltersChange }) {
   const [repoUrl, setRepoUrl] = useState('')
   const [projectPath, setProjectPath] = useState('')
   const [branch, setBranch] = useState('')
+  const [githubToken, setGithubToken] = useState('')
   const [languages, setLanguages] = useState({ python: true, javascript: true })
   const [maxWorkers, setMaxWorkers] = useState(4)
   const [useOnlineCve, setUseOnlineCve] = useState(true)
@@ -19,6 +20,7 @@ export function Sidebar({ onScan, loading, filters, onFiltersChange }) {
       repoUrl: mode === 'github' ? repoUrl : null,
       projectPath: mode === 'local' ? projectPath : null,
       branch: mode === 'github' ? branch || undefined : undefined,
+      githubToken: mode === 'github' ? githubToken || undefined : undefined,
       languages: Object.entries(languages).filter(([, v]) => v).map(([k]) => k),
       maxWorkers,
       useOnlineCve,
@@ -67,6 +69,17 @@ export function Sidebar({ onScan, loading, filters, onFiltersChange }) {
                   value={branch}
                   onChange={(e) => setBranch(e.target.value)}
                   disabled={loading}
+                />
+              </label>
+              <label>
+                <span>GitHub Token <small style={{opacity:0.6, fontWeight:'normal'}}>(private repos)</small></span>
+                <input
+                  type="password"
+                  placeholder="ghp_xxxxxxxxxxxx"
+                  value={githubToken}
+                  onChange={(e) => setGithubToken(e.target.value)}
+                  disabled={loading}
+                  autoComplete="off"
                 />
               </label>
             </>

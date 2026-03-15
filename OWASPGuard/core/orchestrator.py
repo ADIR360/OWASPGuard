@@ -324,7 +324,6 @@ class ScanOrchestrator:
                     if scanner:
                         try:
                             owasp_findings = scanner.scan_file(file_path)
-                            # Add severity scores and remediation to OWASP findings
                             for finding in owasp_findings:
                                 if 'severity_score' not in finding:
                                     finding['severity_score'] = self.severity_scorer.calculate_severity_score(finding)
@@ -334,15 +333,27 @@ class ScanOrchestrator:
                                     except:
                                         finding['remediation'] = finding.get('recommendation', '')
                             findings.extend(owasp_findings)
-                        except Exception as e:
-                            # Silently continue if scanner fails
+                        except Exception:
                             pass
-            
-            # ML-based scoring for findings (do NOT filter out any)
+
+            # ML-based scoring — uses ±5-line context window
             if self.ml_classifier and findings:
+                try:
+                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as _f:
+                        file_lines = _f.readlines()
+                except Exception:
+                    file_lines = []
+
                 for finding in findings:
-                    code_snippet = finding.get('line_content', '')
-                    if not code_snippet:
+                    line_num = finding.get('line_number', 0)
+                    if line_num and file_lines:
+                        start = max(0, line_num - 6)
+                        end   = min(len(file_lines), line_num + 5)
+                        code_snippet = ''.join(file_lines[start:end])
+                    else:
+                        code_snippet = finding.get('line_content', '')
+
+                    if not code_snippet.strip():
                         continue
                     try:
                         is_vuln, confidence = self.ml_classifier.predict(
@@ -352,19 +363,19 @@ class ScanOrchestrator:
                                 'type': finding.get('type', ''),
                             },
                         )
-                        finding['ml_confidence'] = confidence
+                        finding['ml_confidence'] = round(float(confidence), 4)
                     except Exception:
-                        # Ignore ML failures; keep raw finding
                         continue
-            
+
             return findings
-        
-        # Scan files in parallel
-        print(f"[*] Scanning {len(files)} files in parallel ({self.max_workers} workers)...")
+
+        # Scan files in parallel using the parallel scanner
+        print(f"[*] Scanning {len(files)} files...")
         all_findings = self.parallel_scanner.scan_files_parallel(files, scan_single_file)
         self.findings.extend(all_findings)
-        
-        print(f"[+] SAST scan complete: {len(self.findings)} findings from {len(files)} files")
+
+        print(f"[+] SAST scan complete: {len(self.findings)} raw findings from {len(files)} files")
+
     
     def _run_sca_scan(self):
         """Run SCA scanner on dependency files."""
@@ -524,7 +535,31 @@ class ScanOrchestrator:
         
         # Assess risk
         self.findings = self.risk_engine.assess_findings(self.findings)
-        
+
+        # Deduplicate findings — same (file, line, owasp_category) from multiple
+        # scanners produces noisy duplicates; keep the highest severity_score.
+        seen: dict = {}
+        for finding in self.findings:
+            key = (
+                finding.get('file_path', ''),
+                finding.get('line_number', 0),
+                finding.get('owasp_category', ''),
+            )
+            if key not in seen:
+                seen[key] = finding
+            else:
+                # Keep whichever has a higher severity_score
+                if finding.get('severity_score', 0) > seen[key].get('severity_score', 0):
+                    seen[key] = finding
+        self.findings = list(seen.values())
+
         # Sort by severity score (highest first)
         self.findings.sort(key=lambda x: x.get('severity_score', 0), reverse=True)
+
+        # AI verification via Ollama (optional — skipped gracefully if daemon is not running)
+        try:
+            from core.ollama_verifier import verify_findings_with_ollama
+            self.findings = verify_findings_with_ollama(self.findings)
+        except Exception as _ollama_exc:
+            pass  # Ollama not installed or model not pulled — scan still succeeds
 
