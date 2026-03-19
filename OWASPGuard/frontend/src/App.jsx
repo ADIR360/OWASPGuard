@@ -1,36 +1,39 @@
 import { useState, useCallback, useEffect } from 'react'
+import { Routes, Route, Navigate } from 'react-router-dom'
 import './App.css'
 import { Sidebar } from './components/Sidebar'
 import { ViolationsPanel } from './components/ViolationsPanel'
-import { DetailPanel } from './components/DetailPanel'
 import { SummaryCards } from './components/SummaryCards'
 import { AnalyticsPanel } from './components/AnalyticsPanel'
-import { runScan, downloadPdfReport } from './api'
+import { LoginPage } from './components/LoginPage'
+import { MemberManagement } from './components/MemberManagement'
+import { useAuth } from './components/AuthContext'
+import { runScan, getApiBase, downloadPdfReport } from './api'
 
-function App() {
+function Dashboard() {
+  const { user, token } = useAuth()
   const [findings, setFindings] = useState([])
   const [stats, setStats] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
-  const [selectedFinding, setSelectedFinding] = useState(null)
   const [filters, setFilters] = useState({ severity: 'ALL', owasp: 'ALL', search: '' })
   const [apiConnected, setApiConnected] = useState(null)
   const [categorized, setCategorized] = useState({})
   const [exporting, setExporting] = useState(false)
 
+
+  // Check API health
   useEffect(() => {
-    fetch(`${window.location.origin}/api/health`)
+    fetch(`${getApiBase()}/health`)
       .then((r) => (r.ok ? setApiConnected(true) : setApiConnected(false)))
       .catch(() => setApiConnected(false))
   }, [])
 
+
+
   const handleScan = useCallback(async (options) => {
     setLoading(true)
     setError(null)
-    setFindings([])
-    setStats(null)
-    setCategorized({})
-    setSelectedFinding(null)
     try {
       const result = await runScan(undefined, options)
       setFindings(result.findings || [])
@@ -47,11 +50,7 @@ function App() {
     if (!findings.length) return
     setExporting(true)
     try {
-      await downloadPdfReport({
-        findings,
-        stats: stats || {},
-        categorized: categorized || {},
-      })
+      await downloadPdfReport({ findings, stats: stats || {}, categorized: categorized || {} })
     } catch (err) {
       setError(err.message || 'Failed to export PDF report')
     } finally {
@@ -72,63 +71,76 @@ function App() {
   })
 
   return (
-    <div className="app">
-      <header className="app-header">
-        <div className="header-brand">
-          <span className="logo-icon">🛡️</span>
-          <span className="logo-text">OWASPGuard</span>
-          <span className="logo-sub">Violations</span>
-        </div>
-      </header>
-
+    <>
       {apiConnected === false && (
-        <div className="error-banner">
-          Cannot reach API. Ensure the backend is running (e.g. ./OWASPGuard/start_server.sh) and you are on the same origin.
+        <div className="error-banner">Cannot reach API. Ensure the backend is running.</div>
+      )}
+
+      {/* Dashboard Title */}
+      <div className="dashboard-title-bar">
+        <div>
+          <h1 className="dashboard-title">Security Dashboard</h1>
+          <span className="dashboard-subtitle">OWASPGuard</span>
+        </div>
+        <div className="dashboard-title-actions">
+          <div className="user-chip">
+            <span className="user-avatar">{user?.username?.[0]?.toUpperCase() || '?'}</span>
+            <span className="user-name">{user?.username}</span>
+            <span className={`user-role role-${(user?.role || '').toLowerCase()}`}>{user?.role}</span>
+          </div>
+          {stats && (
+            <button type="button" className="export-button" onClick={handleExportPdf} disabled={!findings.length || exporting}>
+              {exporting ? 'Exporting…' : '📄 Export PDF'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {error && <div className="error-banner">{error}</div>}
+
+      <SummaryCards findings={findings} />
+
+      {stats && (
+        <div className="stats-bar">
+          <span className="stat">Files scanned: <strong>{stats.files_scanned ?? 0}</strong></span>
+          <span className="stat">Duration: <strong>{stats.scan_duration?.toFixed(1) ?? 0}s</strong></span>
+          <span className="stat">Source: <strong>{stats.source === 'github' ? 'GitHub' : stats.repo_url || 'Local'}</strong></span>
         </div>
       )}
+
+      <AnalyticsPanel findings={findings} onScan={handleScan} loading={loading} />
+
+      <ViolationsPanel findings={filteredFindings} onScan={handleScan} loading={loading} />
+    </>
+  )
+}
+
+/* ─── App Shell ─── */
+function App() {
+  const { user, loading, logout } = useAuth()
+
+  if (loading) {
+    return (
+      <div className="app loading-screen">
+        <div className="spinner" />
+        <p style={{ color: 'var(--text-muted)', marginTop: 16 }}>Loading…</p>
+      </div>
+    )
+  }
+
+  if (!user) {
+    return <div className="app"><LoginPage /></div>
+  }
+
+  return (
+    <div className="app">
       <div className="app-body">
-        <Sidebar
-          onScan={handleScan}
-          loading={loading}
-          filters={filters}
-          onFiltersChange={setFilters}
-        />
+        <Sidebar />
         <main className="main-content">
-          {error && (
-            <div className="error-banner">
-              {error}
-            </div>
-          )}
-          <SummaryCards findings={findings} />
-          {stats && (
-            <div className="stats-bar">
-              <span className="stat">
-                Files scanned: <strong>{stats.files_scanned ?? 0}</strong>
-              </span>
-              <span className="stat">
-                Duration: <strong>{stats.scan_duration?.toFixed(1) ?? 0}s</strong>
-              </span>
-              <span className="stat">
-                Source:{' '}
-                <strong>{stats.source === 'github' ? 'GitHub' : stats.repo_url || 'Local'}</strong>
-              </span>
-              <button
-                type="button"
-                className="export-button"
-                onClick={handleExportPdf}
-                disabled={!findings.length || exporting}
-              >
-                {exporting ? 'Exporting…' : 'Export as PDF'}
-              </button>
-            </div>
-          )}
-          <AnalyticsPanel findings={findings} />
-          <ViolationsPanel
-            findings={filteredFindings}
-            selected={selectedFinding}
-            onSelect={setSelectedFinding}
-          />
-          <DetailPanel finding={selectedFinding} />
+          <Routes>
+            <Route path="/" element={<Dashboard />} />
+            <Route path="/admin/members" element={user?.role === 'ADMIN' ? <MemberManagement /> : <Navigate to="/" />} />
+          </Routes>
         </main>
       </div>
     </div>

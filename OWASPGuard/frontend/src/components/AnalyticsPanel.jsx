@@ -1,15 +1,11 @@
 import {
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  Tooltip,
-  ResponsiveContainer,
   PieChart,
   Pie,
   Cell,
-  Legend,
+  Tooltip,
+  ResponsiveContainer,
 } from 'recharts'
+import { ScanSourceForm } from './Sidebar'
 
 const SEVERITY_COLORS = {
   CRITICAL: '#E53E3E',
@@ -17,19 +13,6 @@ const SEVERITY_COLORS = {
   MEDIUM: '#D69E2E',
   LOW: '#38A169',
   INFO: '#718096',
-}
-
-const OWASP_LABELS = {
-  A01: 'A01 - Access Control',
-  A02: 'A02 - Crypto Failures',
-  A03: 'A03 - Injection',
-  A04: 'A04 - Insecure Design',
-  A05: 'A05 - Misconfig',
-  A06: 'A06 - Components',
-  A07: 'A07 - Auth Failures',
-  A08: 'A08 - Integrity',
-  A09: 'A09 - Logging',
-  A10: 'A10 - SSRF',
 }
 
 function buildSeverityData(findings) {
@@ -41,159 +24,82 @@ function buildSeverityData(findings) {
   return Object.entries(counts).map(([name, value]) => ({ name, value }))
 }
 
-function buildOwaspData(findings) {
-  const counts = {}
-  for (const f of findings) {
-    const c = (f.owasp_category || 'OTHER').toUpperCase()
-    counts[c] = (counts[c] || 0) + 1
-  }
-  return Object.entries(counts)
-    .sort((a, b) => b[1] - a[1])
-    .map(([cat, value]) => ({
-      name: OWASP_LABELS[cat] || cat,
-      value,
-    }))
-}
-
-function buildFileData(findings, limit = 8) {
-  const counts = {}
-  for (const f of findings) {
-    const file = (f.file_path || 'unknown').split(/[/\\]/).pop()
-    counts[file] = (counts[file] || 0) + 1
-  }
-  return Object.entries(counts)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, limit)
-    .map(([name, value]) => ({ name, value }))
-}
-
-function buildMlConfidenceData(findings) {
-  const buckets = {
-    '0–20%': 0,
-    '20–40%': 0,
-    '40–60%': 0,
-    '60–80%': 0,
-    '80–100%': 0,
-  }
-  let total = 0
-  let sum = 0
-
-  for (const f of findings) {
-    if (f.ml_confidence == null) continue
-    const raw = Number(f.ml_confidence)
-    if (Number.isNaN(raw)) continue
-    const v = Math.min(1, Math.max(0, raw))
-    sum += v
-    total++
-    const pct = v * 100
-    if (pct < 20) buckets['0–20%']++
-    else if (pct < 40) buckets['20–40%']++
-    else if (pct < 60) buckets['40–60%']++
-    else if (pct < 80) buckets['60–80%']++
-    else buckets['80–100%']++
-  }
-
-  const data = Object.entries(buckets).map(([name, value]) => ({ name, value }))
-  const avg = total ? (sum / total) * 100 : null
-
-  return { data, avg, total }
-}
-
-export function AnalyticsPanel({ findings }) {
-  if (!findings.length) {
-    return null
-  }
-
-  const severityData = buildSeverityData(findings)
-  const owaspData = buildOwaspData(findings)
-  const fileData = buildFileData(findings)
-  const ml = buildMlConfidenceData(findings)
-
+const RADIAN = Math.PI / 180
+const renderCustomizedLabel = ({ cx, cy, midAngle, innerRadius, outerRadius, name, value }) => {
+  if (value === 0) return null
+  const radius = outerRadius + 22
+  const x = cx + radius * Math.cos(-midAngle * RADIAN)
+  const y = cy + radius * Math.sin(-midAngle * RADIAN)
   return (
-    <section className="analytics-panel">
-      <div className="analytics-header">
-        <h2>Analytics</h2>
-        <span className="caption">Deeper insights from the current scan</span>
-      </div>
-
-      <div className="analytics-grid">
-        {/* Severity distribution */}
-        <div className="analytics-card">
-          <h3>Severity distribution</h3>
-          <ResponsiveContainer width="100%" height={220}>
-            <PieChart>
-              <Pie
-                data={severityData}
-                dataKey="value"
-                nameKey="name"
-                outerRadius={70}
-                label
-              >
-                {severityData.map((entry) => (
-                  <Cell
-                    key={entry.name}
-                    fill={SEVERITY_COLORS[entry.name] || '#4A5568'}
-                  />
-                ))}
-              </Pie>
-              <Legend />
-              <Tooltip />
-            </PieChart>
-          </ResponsiveContainer>
-        </div>
-
-        {/* Findings by OWASP category */}
-        <div className="analytics-card">
-          <h3>Findings by OWASP category</h3>
-          <ResponsiveContainer width="100%" height={220}>
-            <BarChart data={owaspData} margin={{ left: -20 }}>
-              <XAxis dataKey="name" tick={{ fontSize: 10 }} interval={0} angle={-30} textAnchor="end" />
-              <YAxis allowDecimals={false} />
-              <Tooltip />
-              <Bar dataKey="value" fill="#3182CE" />
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
-
-        {/* Top files by findings */}
-        <div className="analytics-card">
-          <h3>Top files by findings</h3>
-          <ResponsiveContainer width="100%" height={220}>
-            <BarChart data={fileData}>
-              <XAxis dataKey="name" tick={{ fontSize: 10 }} interval={0} angle={-30} textAnchor="end" />
-              <YAxis allowDecimals={false} />
-              <Tooltip />
-              <Bar dataKey="value" fill="#805AD5" />
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
-
-        {/* ML confidence distribution */}
-        <div className="analytics-card">
-          <h3>ML confidence distribution</h3>
-          <div className="ml-summary">
-            <div>
-              <span className="label">Average confidence</span>
-              <span className="value">
-                {ml.avg != null ? `${ml.avg.toFixed(1)}%` : 'N/A'}
-              </span>
-            </div>
-            <div>
-              <span className="label">Findings with ML signal</span>
-              <span className="value">{ml.total}</span>
-            </div>
-          </div>
-          <ResponsiveContainer width="100%" height={180}>
-            <BarChart data={ml.data}>
-              <XAxis dataKey="name" tick={{ fontSize: 10 }} />
-              <YAxis allowDecimals={false} />
-              <Tooltip />
-              <Bar dataKey="value" fill="#2F855A" />
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
-      </div>
-    </section>
+    <text x={x} y={y} fill="#a0aec0" textAnchor={x > cx ? 'start' : 'end'} dominantBaseline="central" fontSize={12}>
+      {`${name}: ${value}`}
+    </text>
   )
 }
 
+export function AnalyticsPanel({ findings, onScan, loading }) {
+  if (!findings.length && !onScan) return null
+
+  const severityData = buildSeverityData(findings)
+  const hasData = findings.length > 0
+
+  return (
+    <section className="analytics-split">
+      {/* Left: Chart */}
+      <div className="analytics-chart-side">
+        <div className="analytics-header">
+          <h2>Analytics</h2>
+          <span className="caption">Deeper insights from the current scan</span>
+        </div>
+        {hasData ? (
+          <div className="analytics-donut-wrap">
+            <ResponsiveContainer width="100%" height={280}>
+              <PieChart>
+                <Pie
+                  data={severityData}
+                  dataKey="value"
+                  nameKey="name"
+                  innerRadius={60}
+                  outerRadius={95}
+                  paddingAngle={3}
+                  label={renderCustomizedLabel}
+                >
+                  {severityData.map((entry) => (
+                    <Cell key={entry.name} fill={SEVERITY_COLORS[entry.name] || '#4A5568'} />
+                  ))}
+                </Pie>
+                <Tooltip
+                  contentStyle={{
+                    background: '#1a222d',
+                    border: '1px solid #2d3748',
+                    borderRadius: 8,
+                    color: '#f7fafc',
+                  }}
+                />
+              </PieChart>
+            </ResponsiveContainer>
+            <div className="analytics-legend">
+              {Object.entries(SEVERITY_COLORS).map(([name, color]) => (
+                <span key={name} className="legend-item">
+                  <span className="legend-dot" style={{ background: color }} />
+                  {name}
+                </span>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="analytics-empty">
+            <p>Run a scan to see analytics</p>
+          </div>
+        )}
+      </div>
+
+      {/* Right: Scan Source Form */}
+      {onScan && (
+        <div className="analytics-scan-side">
+          <ScanSourceForm onScan={onScan} loading={loading} />
+        </div>
+      )}
+    </section>
+  )
+}

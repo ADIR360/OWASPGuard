@@ -1,7 +1,7 @@
 """
 Context Expansion Engine.
 
-Provides each finding with a ±5-line code window around the matched line.
+Provides each finding with a ±10-line code window around the matched line.
 This is fed to the ML classifier and AI Security Council so they can see
 variable assignments, control flow, and sanitization nearby.
 """
@@ -11,7 +11,7 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 # Lines above and below the match to include
-CONTEXT_RADIUS = 5
+CONTEXT_RADIUS = 10
 
 
 def expand_context(findings: list[dict], repo_path: Path) -> list[dict]:

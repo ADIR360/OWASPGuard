@@ -4,7 +4,7 @@ AI Security Council prompts.
 Each function returns a formatted prompt for a specific agent role.
 All prompts include:
   - The vulnerability finding
-  - The context_window (±5 lines of code)
+  - The context_window (±10 lines of code)
   - The agent's specific goal
 
 Design principles:
@@ -32,7 +32,7 @@ FINDING:
 MATCHED LINE:
 {f.get('code_snippet', '(not available)')}
 
-CONTEXT (±5 lines):
+CONTEXT (±10 lines):
 {f.get('context_window', '(not available)')}
 """
 

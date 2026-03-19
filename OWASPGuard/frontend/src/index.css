@@ -1,5 +1,5 @@
 :root {
-  /* Cycode-inspired dark theme */
+  /* Dark theme palette */
   --bg-primary: #0f1419;
   --bg-secondary: #151b23;
   --bg-tertiary: #1a222d;
@@ -21,6 +21,10 @@
   --font-mono: 'JetBrains Mono', ui-monospace, monospace;
   --radius: 8px;
   --radius-lg: 12px;
+  /* Glassmorphism */
+  --glass-bg: rgba(26, 34, 45, 0.7);
+  --glass-border: rgba(255, 255, 255, 0.08);
+  --glass-blur: 12px;
 }
 
 *,

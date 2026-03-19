@@ -6,7 +6,7 @@ import os
 from datetime import datetime, timezone
 from sqlalchemy import (
     create_engine, Column, Integer, String, Float, Boolean,
-    DateTime, Text, JSON, ForeignKey, Enum as SAEnum
+    DateTime, Text, JSON, ForeignKey, Enum as SAEnum, Table
 )
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship
 import enum
@@ -61,9 +61,53 @@ class Severity(str, enum.Enum):
     INFO     = "INFO"
 
 
+class UserRole(str, enum.Enum):
+    ADMIN     = "ADMIN"
+    DEVELOPER = "DEVELOPER"
+
+
+class VulnStatus(str, enum.Enum):
+    OPEN    = "OPEN"
+    FIXED   = "FIXED"
+    IGNORED = "IGNORED"
+
+
+class EventType(str, enum.Enum):
+    DETECTED     = "DETECTED"
+    REDETECTED   = "REDETECTED"
+    IGNORED      = "IGNORED"
+    AUTO_IGNORED = "AUTO_IGNORED"
+    FIXED        = "FIXED"
+
+
+# ---------------------------------------------------------------------------
+# Association table: links findings ↔ scans (many-to-many)
+# ---------------------------------------------------------------------------
+scan_findings = Table(
+    "scan_findings",
+    Base.metadata,
+    Column("scan_id",    Integer, ForeignKey("scans.id",    ondelete="CASCADE"), primary_key=True),
+    Column("finding_id", Integer, ForeignKey("findings.id", ondelete="CASCADE"), primary_key=True),
+)
+
+
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------
+
+class User(Base):
+    """Platform user with role-based access."""
+    __tablename__ = "users"
+
+    id            = Column(Integer, primary_key=True, index=True)
+    username      = Column(String, unique=True, nullable=False)
+    email         = Column(String, unique=True, nullable=False)
+    password_hash = Column(String, nullable=False)
+    role          = Column(SAEnum(UserRole), default=UserRole.DEVELOPER)
+    created_at    = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+    events = relationship("VulnerabilityEvent", back_populates="user")
+
 
 class Repository(Base):
     """A registered GitHub or GitLab repository."""
@@ -76,6 +120,7 @@ class Repository(Base):
     token_env  = Column(String, nullable=True)                 # env var holding PAT
     active     = Column(Boolean, default=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    last_scan  = Column(DateTime, nullable=True)
 
     scans      = relationship("Scan", back_populates="repository", cascade="all, delete")
 
@@ -91,10 +136,11 @@ class Scan(Base):
     status       = Column(SAEnum(ScanStatus), default=ScanStatus.PENDING)
     started_at   = Column(DateTime, nullable=True)
     finished_at  = Column(DateTime, nullable=True)
+    total_vulnerabilities = Column(Integer, default=0)
     scan_meta    = Column(JSON, default=dict)                  # scanner stats, timing
 
     repository   = relationship("Repository", back_populates="scans")
-    findings     = relationship("Finding", back_populates="scan", cascade="all, delete")
+    findings     = relationship("Finding", secondary=scan_findings, back_populates="scans")
 
 
 class Finding(Base):
@@ -102,7 +148,7 @@ class Finding(Base):
     __tablename__ = "findings"
 
     id                = Column(Integer, primary_key=True, index=True)
-    scan_id           = Column(Integer, ForeignKey("scans.id", ondelete="CASCADE"))
+    repo_id           = Column(Integer, ForeignKey("repositories.id", ondelete="CASCADE"), nullable=True)
 
     # Location
     file_path         = Column(String, nullable=False)
@@ -116,6 +162,11 @@ class Finding(Base):
     owasp_category    = Column(String, nullable=True)
     cwe_id            = Column(String, nullable=True)
     severity          = Column(SAEnum(Severity), default=Severity.MEDIUM)
+
+    # Lifecycle tracking
+    status            = Column(SAEnum(VulnStatus), default=VulnStatus.OPEN)
+    first_detected    = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    last_seen         = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     # Detection
     detected_by       = Column(JSON, default=list)             # ["semgrep","bandit"]
@@ -138,7 +189,25 @@ class Finding(Base):
     secure_fix        = Column(Text, nullable=True)
 
     created_at        = Column(DateTime, default=lambda: datetime.now(timezone.utc))
-    scan              = relationship("Scan", back_populates="findings")
+
+    # Relationships
+    scans             = relationship("Scan", secondary=scan_findings, back_populates="findings")
+    events            = relationship("VulnerabilityEvent", back_populates="finding", cascade="all, delete")
+
+
+class VulnerabilityEvent(Base):
+    """Audit log entry recording a vulnerability lifecycle event."""
+    __tablename__ = "vulnerability_events"
+
+    id               = Column(Integer, primary_key=True, index=True)
+    finding_id       = Column(Integer, ForeignKey("findings.id", ondelete="CASCADE"), nullable=False)
+    event_type       = Column(SAEnum(EventType), nullable=False)
+    user_id          = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    timestamp        = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    notes            = Column(Text, nullable=True)
+
+    finding = relationship("Finding", back_populates="events")
+    user    = relationship("User", back_populates="events")
 
 
 class ThreatIntelEntry(Base):

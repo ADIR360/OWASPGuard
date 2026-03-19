@@ -336,7 +336,7 @@ class ScanOrchestrator:
                         except Exception:
                             pass
 
-            # ML-based scoring — uses ±5-line context window
+            # ML-based scoring — uses ±10-line context window
             if self.ml_classifier and findings:
                 try:
                     with open(file_path, 'r', encoding='utf-8', errors='ignore') as _f:
@@ -347,8 +347,8 @@ class ScanOrchestrator:
                 for finding in findings:
                     line_num = finding.get('line_number', 0)
                     if line_num and file_lines:
-                        start = max(0, line_num - 6)
-                        end   = min(len(file_lines), line_num + 5)
+                        start = max(0, line_num - 11)
+                        end   = min(len(file_lines), line_num + 10)
                         code_snippet = ''.join(file_lines[start:end])
                     else:
                         code_snippet = finding.get('line_content', '')
@@ -558,8 +558,13 @@ class ScanOrchestrator:
 
         # AI verification via Ollama (optional — skipped gracefully if daemon is not running)
         try:
-            from core.ollama_verifier import verify_findings_with_ollama
-            self.findings = verify_findings_with_ollama(self.findings)
+            from core.ollama_verifier import _ensure_ollama_running, verify_findings_with_ollama
+            if _ensure_ollama_running():
+                print("[*] Running Ollama AI verification on findings...")
+                self.findings = verify_findings_with_ollama(self.findings)
+                print("[+] Ollama verification complete")
+            else:
+                print("[!] Ollama not available — skipping AI verification. Start with: ollama serve")
         except Exception as _ollama_exc:
-            pass  # Ollama not installed or model not pulled — scan still succeeds
+            print(f"[!] Ollama verification skipped: {_ollama_exc}")
 

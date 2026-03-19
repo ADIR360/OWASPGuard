@@ -1,184 +1,134 @@
 import { useState } from 'react'
+import { Link, useLocation } from 'react-router-dom'
+import { useAuth } from './AuthContext'
 
-const SEVERITIES = ['ALL', 'CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO']
-const OWASP = ['ALL', 'A01', 'A02', 'A03', 'A04', 'A05', 'A06', 'A07', 'A08', 'A09', 'A10']
+export function Sidebar() {
+  const { user } = useAuth()
+  const location = useLocation()
 
-export function Sidebar({ onScan, loading, filters, onFiltersChange }) {
-  const [mode, setMode] = useState('github')
+  const navItems = [
+    { icon: '📊', label: 'Dashboard', path: '/' },
+    { icon: '🔍', label: 'Scans', path: '/' },
+    { icon: '📦', label: 'Repositories', path: '/' },
+    { icon: '📈', label: 'Analytics', path: '/' },
+    { icon: '⚙️', label: 'Settings', path: '/' },
+  ]
+
+  return (
+    <aside className="sidebar-icon">
+      <div className="sidebar-icon-logo">
+        <span className="sidebar-logo-mark">🛡️</span>
+      </div>
+      <nav className="sidebar-icon-nav">
+        {navItems.map((item, i) => (
+          <Link
+            key={i}
+            to={item.path}
+            className={`sidebar-icon-item ${location.pathname === item.path && i === 0 ? 'active' : ''}`}
+            title={item.label}
+          >
+            <span className="sidebar-icon-emoji">{item.icon}</span>
+            <span className="sidebar-icon-label">{item.label}</span>
+          </Link>
+        ))}
+        {user?.role === 'ADMIN' && (
+          <Link
+            to="/admin/members"
+            className={`sidebar-icon-item ${location.pathname === '/admin/members' ? 'active' : ''}`}
+            title="Members"
+          >
+            <span className="sidebar-icon-emoji">👥</span>
+            <span className="sidebar-icon-label">Members</span>
+          </Link>
+        )}
+      </nav>
+    </aside>
+  )
+}
+
+/* ── Scan Source Form (now a standalone component used in main content area) ── */
+export function ScanSourceForm({ onScan, loading }) {
+  const { user } = useAuth()
   const [repoUrl, setRepoUrl] = useState('')
-  const [projectPath, setProjectPath] = useState('')
   const [branch, setBranch] = useState('')
   const [githubToken, setGithubToken] = useState('')
-  const [languages, setLanguages] = useState({ python: true, javascript: true })
-  const [maxWorkers, setMaxWorkers] = useState(4)
-  const [useOnlineCve, setUseOnlineCve] = useState(true)
+  const [scanType, setScanType] = useState('')
+
+  const canScan = user?.role === 'ADMIN' || user?.role === 'DEVELOPER'
 
   const handleSubmit = (e) => {
     e.preventDefault()
     onScan({
-      mode,
-      repoUrl: mode === 'github' ? repoUrl : null,
-      projectPath: mode === 'local' ? projectPath : null,
-      branch: mode === 'github' ? branch || undefined : undefined,
-      githubToken: mode === 'github' ? githubToken || undefined : undefined,
-      languages: Object.entries(languages).filter(([, v]) => v).map(([k]) => k),
-      maxWorkers,
-      useOnlineCve,
+      mode: 'github',
+      repoUrl,
+      branch: branch || undefined,
+      githubToken: githubToken || undefined,
+      languages: ['python', 'javascript'],
+      maxWorkers: 4,
+      useOnlineCve: true,
     })
   }
 
-  return (
-    <aside className="sidebar">
-      <div className="sidebar-section">
-        <h2>Scan Source</h2>
-        <form onSubmit={handleSubmit}>
-          <div className="mode-tabs">
-            <button
-              type="button"
-              className={mode === 'github' ? 'active' : ''}
-              onClick={() => setMode('github')}
-            >
-              GitHub
-            </button>
-            <button
-              type="button"
-              className={mode === 'local' ? 'active' : ''}
-              onClick={() => setMode('local')}
-            >
-              Local Path
-            </button>
-          </div>
-
-          {mode === 'github' ? (
-            <>
-              <label>
-                <span>Repository URL</span>
-                <input
-                  type="text"
-                  placeholder="https://github.com/owner/repo"
-                  value={repoUrl}
-                  onChange={(e) => setRepoUrl(e.target.value)}
-                  disabled={loading}
-                />
-              </label>
-              <label>
-                <span>Branch (optional)</span>
-                <input
-                  type="text"
-                  placeholder="main"
-                  value={branch}
-                  onChange={(e) => setBranch(e.target.value)}
-                  disabled={loading}
-                />
-              </label>
-              <label>
-                <span>GitHub Token <small style={{opacity:0.6, fontWeight:'normal'}}>(private repos)</small></span>
-                <input
-                  type="password"
-                  placeholder="ghp_xxxxxxxxxxxx"
-                  value={githubToken}
-                  onChange={(e) => setGithubToken(e.target.value)}
-                  disabled={loading}
-                  autoComplete="off"
-                />
-              </label>
-            </>
-          ) : (
-            <label>
-              <span>Project path</span>
-              <input
-                type="text"
-                placeholder="/path/to/project"
-                value={projectPath}
-                onChange={(e) => setProjectPath(e.target.value)}
-                disabled={loading}
-              />
-            </label>
-          )}
-
-          <div className="field-row">
-            <label className="checkbox">
-              <input
-                type="checkbox"
-                checked={languages.python}
-                onChange={(e) => setLanguages((p) => ({ ...p, python: e.target.checked }))}
-                disabled={loading}
-              />
-              Python
-            </label>
-            <label className="checkbox">
-              <input
-                type="checkbox"
-                checked={languages.javascript}
-                onChange={(e) => setLanguages((p) => ({ ...p, javascript: e.target.checked }))}
-                disabled={loading}
-              />
-              JavaScript
-            </label>
-          </div>
-
-          <label>
-            <span>Max workers</span>
-            <input
-              type="number"
-              min={1}
-              max={32}
-              value={maxWorkers}
-              onChange={(e) => setMaxWorkers(Number(e.target.value))}
-              disabled={loading}
-            />
-          </label>
-
-          <label className="checkbox">
-            <input
-              type="checkbox"
-              checked={useOnlineCve}
-              onChange={(e) => setUseOnlineCve(e.target.checked)}
-              disabled={loading}
-            />
-            Use online CVE sources
-          </label>
-
-          <button type="submit" className="scan-button" disabled={loading}>
-            {loading ? 'Scanning…' : 'Run Scan'}
-          </button>
-        </form>
+  if (!canScan) {
+    return (
+      <div className="scan-source-card">
+        <h3>Scan Source</h3>
+        <div className="viewer-notice">
+          <span className="viewer-icon">🔒</span>
+          <p>You have <strong>Viewer</strong> access.</p>
+        </div>
       </div>
+    )
+  }
 
-      <div className="sidebar-section">
-        <h2>Filters</h2>
+  return (
+    <div className="scan-source-card">
+      <h3>Scan Source</h3>
+      <form onSubmit={handleSubmit} className="scan-source-form">
         <label>
-          <span>Severity</span>
-          <select
-            value={filters.severity}
-            onChange={(e) => onFiltersChange((p) => ({ ...p, severity: e.target.value }))}
-          >
-            {SEVERITIES.map((s) => (
-              <option key={s} value={s}>{s}</option>
-            ))}
-          </select>
-        </label>
-        <label>
-          <span>OWASP</span>
-          <select
-            value={filters.owasp}
-            onChange={(e) => onFiltersChange((p) => ({ ...p, owasp: e.target.value }))}
-          >
-            {OWASP.map((o) => (
-              <option key={o} value={o}>{o}</option>
-            ))}
-          </select>
-        </label>
-        <label>
-          <span>Search</span>
+          <span>Repository URL</span>
           <input
             type="text"
-            placeholder="File or description…"
-            value={filters.search}
-            onChange={(e) => onFiltersChange((p) => ({ ...p, search: e.target.value }))}
+            placeholder="https://www.github.com/repository/"
+            value={repoUrl}
+            onChange={(e) => setRepoUrl(e.target.value)}
+            disabled={loading}
           />
         </label>
-      </div>
-    </aside>
+        <label>
+          <span>Branch</span>
+          <input
+            type="text"
+            placeholder="branch"
+            value={branch}
+            onChange={(e) => setBranch(e.target.value)}
+            disabled={loading}
+          />
+        </label>
+        <label>
+          <span>Scan Type</span>
+          <select value={scanType} onChange={(e) => setScanType(e.target.value)} disabled={loading}>
+            <option value="">Select Type</option>
+            <option value="full">Full Scan</option>
+            <option value="quick">Quick Scan</option>
+            <option value="deep">Deep Scan</option>
+          </select>
+        </label>
+        <label>
+          <span>GitHub Token <small style={{opacity:0.6}}>(private repos)</small></span>
+          <input
+            type="password"
+            placeholder="ghp_xxxxxxxxxxxx"
+            value={githubToken}
+            onChange={(e) => setGithubToken(e.target.value)}
+            disabled={loading}
+            autoComplete="off"
+          />
+        </label>
+        <button type="submit" className="scan-run-button" disabled={loading}>
+          {loading ? 'Scanning…' : 'Run Scan'}
+        </button>
+      </form>
+    </div>
   )
 }

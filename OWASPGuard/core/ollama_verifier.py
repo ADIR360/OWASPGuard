@@ -36,21 +36,28 @@ def _ensure_ollama_running() -> bool:
     except Exception:
         pass
 
-    # Try to start daemon
+    # Try to start daemon with retry
     try:
         subprocess.Popen(
             ["ollama", "serve"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        import time; time.sleep(2)
-        import ollama as _ol
-        _ol.list()
-        log.info("[Ollama] Daemon started automatically")
-        return True
+        import time
+        for attempt in range(4):
+            time.sleep(1 + attempt)
+            try:
+                import ollama as _ol
+                _ol.list()
+                log.info("[Ollama] Daemon started automatically (attempt %d)", attempt + 1)
+                return True
+            except Exception:
+                continue
+    except FileNotFoundError:
+        log.warning("[Ollama] 'ollama' command not found. Install from https://ollama.com")
     except Exception as exc:
         log.warning("[Ollama] Cannot start daemon: %s", exc)
-        return False
+    return False
 
 
 def _model_available(model: str) -> bool:
@@ -105,7 +112,7 @@ FINDING:
 
 CODE (with context):
 ```
-{snippet[:1500]}
+{snippet[:2500]}
 ```
 
 TASK: Determine if this is a TRUE POSITIVE vulnerability or a FALSE POSITIVE.
