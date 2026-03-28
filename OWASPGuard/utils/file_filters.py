@@ -47,16 +47,41 @@ def is_binary_file(file_path: Path) -> bool:
     Returns:
         True if file appears to be binary
     """
-    # Check extension
+    # Check extension first — never classify known source/config files as binary
+    KNOWN_TEXT_EXTENSIONS = {
+        '.py', '.pyw', '.pyx', '.pyi',
+        '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts',
+        '.java', '.jsp', '.jspx', '.kt', '.kts',
+        '.go', '.rb', '.php', '.c', '.cpp', '.h', '.hpp', '.cs',
+        '.rs', '.swift', '.scala', '.groovy',
+        '.sh', '.bash', '.zsh', '.fish', '.bat', '.cmd', '.ps1',
+        '.json', '.yaml', '.yml', '.toml', '.ini', '.conf', '.cfg',
+        '.xml', '.html', '.htm', '.css', '.scss', '.sass', '.less',
+        '.md', '.txt', '.csv', '.tsv', '.rst', '.tex',
+        '.env', '.gitignore', '.dockerignore', '.editorconfig',
+        '.sql', '.graphql', '.gql', '.proto',
+        '.tf', '.hcl',  # Terraform/HCL
+        '.vue', '.svelte',  # Frontend frameworks
+        'Dockerfile', 'Makefile', 'Vagrantfile', 'Gemfile',
+    }
+    
+    if file_path.suffix.lower() in KNOWN_TEXT_EXTENSIONS:
+        return False
+    
+    # Also check for extensionless known text files
+    if file_path.name in {'Dockerfile', 'Makefile', 'Vagrantfile', 'Gemfile', 'Rakefile', 'Procfile'}:
+        return False
+    
+    # Check against known binary extensions
     if file_path.suffix.lower() in BINARY_EXTENSIONS:
         return True
     
-    # Check MIME type
+    # For unknown extensions, check MIME type
     mime_type, _ = mimetypes.guess_type(str(file_path))
-    if mime_type and not mime_type.startswith('text'):
+    if mime_type and not mime_type.startswith('text') and mime_type != 'application/json':
         return True
     
-    # Try reading first bytes
+    # Try reading first bytes for truly unknown files
     try:
         with open(file_path, 'rb') as f:
             chunk = f.read(512)

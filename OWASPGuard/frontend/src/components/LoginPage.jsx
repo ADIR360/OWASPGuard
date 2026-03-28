@@ -32,7 +32,11 @@ export function LoginPage() {
     <div className="login-page">
       <div className="login-card">
         <div className="login-header">
-          <span className="login-logo">🛡️</span>
+          <span className="login-logo">
+            <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#3182ce" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+            </svg>
+          </span>
           <h1>OWASPGuard</h1>
           <p className="login-subtitle">AI-Driven DevSecOps Platform</p>
         </div>
@@ -97,7 +101,7 @@ export function LoginPage() {
           </label>
           {isSignup && (
             <p className="signup-role-note">
-              🔒 New accounts are assigned <strong>Viewer</strong> access. An admin can upgrade your role.
+              New accounts are assigned <strong>Viewer</strong> access. An admin can upgrade your role.
             </p>
           )}
           <button type="submit" className="login-submit" disabled={loading}>

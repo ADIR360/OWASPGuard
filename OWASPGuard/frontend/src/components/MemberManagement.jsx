@@ -72,7 +72,7 @@ export function MemberManagement() {
   return (
     <div className="mm-page">
       <div className="mm-header">
-        <h1>👥 Member Management</h1>
+        <h1>Member Management</h1>
         <p className="mm-subtitle">Manage user roles and access permissions</p>
       </div>
 
@@ -129,7 +129,7 @@ export function MemberManagement() {
                         onClick={() => deleteUser(u.id, u.username)}
                         title="Delete user"
                       >
-                        🗑️
+                        ×
                       </button>
                     </td>
                   </tr>

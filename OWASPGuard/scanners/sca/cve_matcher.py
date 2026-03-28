@@ -20,15 +20,19 @@ except ImportError:
 class CVEMatcher:
     """Matches dependencies against local CVE database."""
     
-    def __init__(self, cve_db_path: str = "scanners/sca/local_cve_db.json", use_online: bool = True):
+    def __init__(self, cve_db_path: str = None, use_online: bool = True):
         """
         Initialize CVE matcher.
         
         Args:
-            cve_db_path: Path to local CVE database JSON file
+            cve_db_path: Path to local CVE database JSON file (auto-detected if None)
             use_online: Whether to fetch CVE data from online sources
         """
-        self.cve_db_path = Path(cve_db_path)
+        # Resolve path relative to this module's directory so it works regardless of CWD
+        if cve_db_path is None:
+            self.cve_db_path = Path(__file__).parent / "local_cve_db.json"
+        else:
+            self.cve_db_path = Path(cve_db_path)
         self.cve_database: Dict = {}
         self.use_online = use_online
         self.cve_fetcher = CVEFetcher() if use_online else None
@@ -37,7 +41,7 @@ class CVEMatcher:
         if OSV_AVAILABLE and OSVDatabase:
             try:
                 self.osv_db = OSVDatabase()
-            except:
+            except Exception:
                 self.osv_db = None
         else:
             self.osv_db = None
@@ -46,22 +50,18 @@ class CVEMatcher:
     
     def _load_cve_database(self):
         """Load CVE database from JSON file."""
-        # Try relative path first
-        if not self.cve_db_path.exists():
-            # Try absolute path from project root
-            self.cve_db_path = Path(__file__).parent.parent.parent / "scanners" / "sca" / "local_cve_db.json"
-        
         if self.cve_db_path.exists():
             try:
                 with open(self.cve_db_path, 'r', encoding='utf-8') as f:
                     self.cve_database = json.load(f)
+                print(f"[+] CVE local database loaded: {len(self.cve_database)} packages")
             except (json.JSONDecodeError, IOError) as e:
                 print(f"[!] Warning: Could not load CVE database: {e}")
                 self.cve_database = {}
         else:
             # Initialize with empty database
             self.cve_database = {}
-            print("[!] Warning: CVE database not found. SCA scanning will be limited.")
+            print(f"[!] Warning: CVE database not found at {self.cve_db_path}. SCA scanning will use OSV/online sources.")
     
     def match(self, dependencies: List[Dict]) -> List[Dict]:
         """

@@ -2,6 +2,34 @@ import { useState, useEffect } from 'react'
 import { useAuth } from './AuthContext'
 import { getApiBase } from '../api'
 
+/* ── SVG Icons ── */
+const SearchIcon = () => (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" />
+  </svg>
+)
+const CheckIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+    <polyline points="20 6 9 17 4 12" />
+  </svg>
+)
+const XIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+    <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+  </svg>
+)
+const ClockIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" />
+  </svg>
+)
+const ClipboardIcon = () => (
+  <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M16 4h2a2 2 0 012 2v14a2 2 0 01-2 2H6a2 2 0 01-2-2V6a2 2 0 012-2h2" />
+    <rect x="8" y="2" width="8" height="4" rx="1" ry="1" />
+  </svg>
+)
+
 export function ScansPage() {
   const { token } = useAuth()
   const [scans, setScans] = useState([])
@@ -41,18 +69,18 @@ export function ScansPage() {
   })
 
   const formatDuration = (s) => {
-    if (!s.started_at || !s.finished_at) return '—'
+    if (!s.started_at || !s.finished_at) return '\u2014'
     const start = new Date(s.started_at)
     const end = new Date(s.finished_at)
     const diffMs = end - start
-    if (diffMs < 0) return '—'
+    if (diffMs < 0) return '\u2014'
     const mins = Math.floor(diffMs / 60000)
     const secs = Math.floor((diffMs % 60000) / 1000)
     return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`
   }
 
   const formatDate = (iso) => {
-    if (!iso) return '—'
+    if (!iso) return '\u2014'
     const d = new Date(iso)
     return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) +
       ', ' + d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })
@@ -60,10 +88,10 @@ export function ScansPage() {
 
   const getStatusBadge = (status) => {
     const s = (status || '').toLowerCase()
-    if (s === 'done' || s === 'success' || s === 'completed') return { cls: 'status-success', label: 'Success', icon: '✅' }
-    if (s === 'running' || s === 'in_progress') return { cls: 'status-running', label: 'Running', icon: '⏳' }
-    if (s === 'failed' || s === 'error') return { cls: 'status-failed', label: 'Failed', icon: '❌' }
-    return { cls: 'status-default', label: status || 'Unknown', icon: '•' }
+    if (s === 'done' || s === 'success' || s === 'completed') return { cls: 'status-success', label: 'Success', Icon: CheckIcon }
+    if (s === 'running' || s === 'in_progress') return { cls: 'status-running', label: 'Running', Icon: ClockIcon }
+    if (s === 'failed' || s === 'error') return { cls: 'status-failed', label: 'Failed', Icon: XIcon }
+    return { cls: 'status-default', label: status || 'Unknown', Icon: () => <span style={{display:'inline-block',width:6,height:6,borderRadius:'50%',background:'#718096'}} /> }
   }
 
   return (
@@ -72,7 +100,7 @@ export function ScansPage() {
         <h1 className="scans-title">Scans History</h1>
         <div className="scans-header-actions">
           <div className="scans-search-wrap">
-            <span className="scans-search-icon">🔍</span>
+            <span className="scans-search-icon"><SearchIcon /></span>
             <input
               type="text"
               className="scans-search"
@@ -93,7 +121,7 @@ export function ScansPage() {
         <div className="scans-loading"><div className="spinner" /><p>Loading scans...</p></div>
       ) : filteredScans.length === 0 ? (
         <div className="scans-empty">
-          <span className="scans-empty-icon">📋</span>
+          <span className="scans-empty-icon"><ClipboardIcon /></span>
           <h3>No scans found</h3>
           <p>{search ? 'Try a different search query' : 'Run your first scan from the Dashboard'}</p>
         </div>
@@ -121,10 +149,10 @@ export function ScansPage() {
                 return (
                   <tr key={s.id} className="scans-row">
                     <td className="scan-id">S-{s.id}</td>
-                    <td className="scan-repo">{s.repo || s.source || '—'}</td>
+                    <td className="scan-repo">{s.repo || s.source || '\u2014'}</td>
                     <td>
                       <span className={`scan-status-badge ${st.cls}`}>
-                        <span className="scan-status-icon">{st.icon}</span> {st.label}
+                        <span className="scan-status-icon"><st.Icon /></span> {st.label}
                       </span>
                     </td>
                     <td className="scan-duration">{formatDuration(s)}</td>

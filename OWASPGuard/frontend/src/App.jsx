@@ -6,9 +6,24 @@ import { ViolationsPanel } from './components/ViolationsPanel'
 import { SummaryCards } from './components/SummaryCards'
 import { AnalyticsPanel } from './components/AnalyticsPanel'
 import { LoginPage } from './components/LoginPage'
+import { LandingPage } from './components/LandingPage'
 import { MemberManagement } from './components/MemberManagement'
+import { SettingsPage } from './components/SettingsPage'
+import { ScansPage } from './components/ScansPage'
+import { RepositoriesPage } from './components/RepositoriesPage'
+import { AnalyticsPage } from './components/AnalyticsPage'
 import { useAuth } from './components/AuthContext'
 import { runScan, getApiBase, downloadPdfReport } from './api'
+
+/* Filter: exclude high-confidence false positives (>79% AI confidence) */
+function filterFalsePositives(findings) {
+  return findings.filter(f => {
+    if (f.ai_verdict === 'FALSE_POSITIVE' && f.ai_confidence != null && f.ai_confidence > 0.79) {
+      return false
+    }
+    return true
+  })
+}
 
 function Dashboard() {
   const { user, token } = useAuth()
@@ -29,6 +44,30 @@ function Dashboard() {
       .catch(() => setApiConnected(false))
   }, [])
 
+  // Load existing findings from database on mount
+  useEffect(() => {
+    if (!token) return
+    const headers = { Authorization: `Bearer ${token}` }
+    const base = getApiBase()
+
+    // Fetch all stored findings
+    fetch(`${base}/dashboard/findings`, { headers })
+      .then((r) => (r.ok ? r.json() : Promise.reject()))
+      .then((data) => {
+        const raw = data.findings || []
+        setFindings(filterFalsePositives(raw))
+      })
+      .catch(() => {})
+
+    // Fetch stats
+    fetch(`${base}/stats`, { headers })
+      .then((r) => (r.ok ? r.json() : Promise.reject()))
+      .then((data) => {
+        setStats(data)
+      })
+      .catch(() => {})
+  }, [token])
+
 
 
   const handleScan = useCallback(async (options) => {
@@ -36,7 +75,9 @@ function Dashboard() {
     setError(null)
     try {
       const result = await runScan(undefined, options)
-      setFindings(result.findings || [])
+      // Apply false positive filter before storing
+      const rawFindings = result.findings || []
+      setFindings(filterFalsePositives(rawFindings))
       setStats(result.stats || {})
       setCategorized(result.categorized || {})
     } catch (err) {
@@ -90,7 +131,7 @@ function Dashboard() {
           </div>
           {stats && (
             <button type="button" className="export-button" onClick={handleExportPdf} disabled={!findings.length || exporting}>
-              {exporting ? 'Exporting…' : '📄 Export PDF'}
+              {exporting ? 'Exporting...' : 'Export PDF'}
             </button>
           )}
         </div>
@@ -134,15 +175,30 @@ function App() {
 
   return (
     <div className="app">
-      <div className="app-body">
-        <Sidebar />
-        <main className="main-content">
-          <Routes>
-            <Route path="/" element={<Dashboard />} />
-            <Route path="/admin/members" element={user?.role === 'ADMIN' ? <MemberManagement /> : <Navigate to="/" />} />
-          </Routes>
-        </main>
-      </div>
+      <Routes>
+        {/* Landing page — full width, no sidebar */}
+        <Route path="/" element={<LandingPage />} />
+
+        {/* All inner pages — sidebar + main content */}
+        <Route
+          path="/*"
+          element={
+            <div className="app-body">
+              <Sidebar />
+              <main className="main-content">
+                <Routes>
+                  <Route path="dashboard" element={<Dashboard />} />
+                  <Route path="scans" element={<ScansPage />} />
+                  <Route path="repos" element={<RepositoriesPage />} />
+                  <Route path="analytics" element={<AnalyticsPage />} />
+                  <Route path="settings" element={<SettingsPage />} />
+                  <Route path="admin/members" element={user?.role === 'ADMIN' ? <MemberManagement /> : <Navigate to="/" />} />
+                </Routes>
+              </main>
+            </div>
+          }
+        />
+      </Routes>
     </div>
   )
 }

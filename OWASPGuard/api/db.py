@@ -34,7 +34,58 @@ def get_db():
 
 
 def init_db():
+    """Create tables if they don't exist, then add any missing columns."""
     Base.metadata.create_all(bind=engine)
+    _migrate_missing_columns()
+
+
+def _migrate_missing_columns():
+    """Auto-add columns that exist in ORM models but not in the SQLite DB.
+
+    SQLAlchemy's create_all never alters existing tables, so new columns
+    added to models after the DB was first created will be missing.
+    This function inspects and issues ALTER TABLE ADD COLUMN as needed.
+    """
+    import sqlalchemy as sa
+
+    inspector = sa.inspect(engine)
+    existing_tables = inspector.get_table_names()
+
+    for table_name, table_obj in Base.metadata.tables.items():
+        if table_name not in existing_tables:
+            continue  # table will be created by create_all
+
+        existing_cols = {c["name"] for c in inspector.get_columns(table_name)}
+
+        for col in table_obj.columns:
+            if col.name in existing_cols:
+                continue
+
+            # Derive the SQL type string
+            col_type = col.type.compile(engine.dialect)
+
+            # Build default clause
+            default_clause = ""
+            if col.default is not None:
+                val = col.default.arg
+                if callable(val):
+                    pass  # skip callable defaults (handled by ORM)
+                elif isinstance(val, str):
+                    default_clause = f" DEFAULT '{val}'"
+                elif isinstance(val, bool):
+                    default_clause = f" DEFAULT {1 if val else 0}"
+                elif isinstance(val, (int, float)):
+                    default_clause = f" DEFAULT {val}"
+
+            sql = f"ALTER TABLE {table_name} ADD COLUMN {col.name} {col_type}{default_clause}"
+            try:
+                with engine.begin() as conn:
+                    conn.execute(sa.text(sql))
+                print(f"[DB Migration] Added column {table_name}.{col.name} ({col_type})")
+            except Exception as exc:
+                # Column might already exist in a race, or other edge case
+                if "duplicate column" not in str(exc).lower():
+                    print(f"[DB Migration] Warning: could not add {table_name}.{col.name}: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -86,14 +137,17 @@ class User(Base):
 
 class Repository(Base):
     __tablename__ = "repositories"
-    id         = Column(Integer, primary_key=True, index=True)
-    name       = Column(String, unique=True, nullable=False)
-    url        = Column(String, nullable=False)
-    platform   = Column(String, default="github")
-    active     = Column(Boolean, default=True)
-    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
-    last_scan  = Column(DateTime, nullable=True)
-    scans      = relationship("Scan", back_populates="repository", cascade="all, delete")
+    id             = Column(Integer, primary_key=True, index=True)
+    name           = Column(String, unique=True, nullable=False)
+    url            = Column(String, nullable=False)
+    platform       = Column(String, default="github")
+    active         = Column(Boolean, default=True)
+    created_at     = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    last_scan      = Column(DateTime, nullable=True)
+    github_token   = Column(String, nullable=True)       # PAT for private repos
+    webhook_secret = Column(String, nullable=True)       # webhook signature secret
+    scan_interval  = Column(Integer, default=28800)      # seconds between auto-scans (8 hours)
+    scans          = relationship("Scan", back_populates="repository", cascade="all, delete")
 
 
 class Scan(Base):
@@ -148,6 +202,10 @@ class Finding(Base):
     remediation       = Column(Text, nullable=True)
     exploit_example   = Column(Text, nullable=True)
     secure_fix        = Column(Text, nullable=True)
+
+    # Exploitability engine
+    exploit_analysis  = Column(JSON, nullable=True)      # full exploit analysis result
+    exploit_confirmed = Column(Boolean, nullable=True)   # True if exploit was confirmed
 
     # SCA fields
     package           = Column(String, nullable=True)

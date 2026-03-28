@@ -87,4 +87,70 @@ const downloadPdfReport = async ({ findings, stats, categorized }) => {
   }
 }
 
-export { runScan, getApiBase, downloadPdfReport }
+/**
+ * Connect a GitHub account — discovers and registers all repos.
+ */
+const connectGitHub = async (authToken, githubPat, includePrivate = true) => {
+  const base = getApiBase()
+  const res = await fetch(`${base}/github/connect`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${authToken}`,
+    },
+    body: JSON.stringify({ github_token: githubPat, include_private: includePrivate }),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new Error(data.detail || `GitHub connection failed (${res.status})`)
+  }
+  return data
+}
+
+/**
+ * Preview repos available with a GitHub token.
+ */
+const previewGitHubRepos = async (authToken, githubPat) => {
+  const base = getApiBase()
+  const res = await fetch(`${base}/github/repos?token=${encodeURIComponent(githubPat)}`, {
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new Error(data.detail || `Failed to list repos (${res.status})`)
+  }
+  return data
+}
+
+/**
+ * Run exploitability analysis on a vulnerability.
+ */
+const runExploitAnalysis = async (authToken, vulnId) => {
+  const base = getApiBase()
+  const res = await fetch(`${base}/vulnerabilities/${vulnId}/exploit-analysis`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new Error(data.detail || `Exploit analysis failed (${res.status})`)
+  }
+  return data
+}
+
+/**
+ * Get existing exploit analysis for a vulnerability.
+ */
+const getExploitAnalysis = async (authToken, vulnId) => {
+  const base = getApiBase()
+  const res = await fetch(`${base}/vulnerabilities/${vulnId}/exploit-analysis`, {
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new Error(data.detail || `Failed to get analysis (${res.status})`)
+  }
+  return data
+}
+
+export { runScan, getApiBase, downloadPdfReport, connectGitHub, previewGitHubRepos, runExploitAnalysis, getExploitAnalysis }

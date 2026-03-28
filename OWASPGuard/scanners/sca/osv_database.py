@@ -29,7 +29,9 @@ class OSVDatabase:
     - Last-updated tracking for incremental updates
     """
     
-    def __init__(self, db_path: str = "scanners/sca/osv.db"):
+    def __init__(self, db_path: str = None):
+        if db_path is None:
+            db_path = str(Path(__file__).parent / "osv.db")
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)

@@ -23,7 +23,7 @@ class PDFReportGenerator:
     def _setup_styles(self):
         """Setup custom paragraph styles."""
         self.styles.add(ParagraphStyle(
-            name='Title',
+            name='ReportTitle',
             parent=self.styles['Heading1'],
             fontSize=24,
             textColor=colors.HexColor('#1a1a1a'),
@@ -32,7 +32,7 @@ class PDFReportGenerator:
         ))
         
         self.styles.add(ParagraphStyle(
-            name='Heading2',
+            name='ReportHeading2',
             parent=self.styles['Heading2'],
             fontSize=14,
             textColor=colors.HexColor('#2c3e50'),
@@ -62,21 +62,21 @@ class PDFReportGenerator:
         story = []
         
         # Title
-        story.append(Paragraph("OWASPGuard Security Report", self.styles['Title']))
+        story.append(Paragraph("OWASPGuard Security Report", self.styles['ReportTitle']))
         story.append(Spacer(1, 0.2*inch))
         
         # Summary
-        story.append(Paragraph("Executive Summary", self.styles['Heading2']))
+        story.append(Paragraph("Executive Summary", self.styles['ReportHeading2']))
         self._add_summary_table(story, results)
         story.append(Spacer(1, 0.3*inch))
         
         # Findings by OWASP Category
-        story.append(Paragraph("Findings by OWASP Top 10 Category", self.styles['Heading2']))
+        story.append(Paragraph("Findings by OWASP Top 10 Category", self.styles['ReportHeading2']))
         self._add_owasp_breakdown(story, results)
         story.append(Spacer(1, 0.3*inch))
         
         # Detailed Findings
-        story.append(Paragraph("Detailed Findings", self.styles['Heading2']))
+        story.append(Paragraph("Detailed Findings", self.styles['ReportHeading2']))
         self._add_findings(story, results.get('findings', []))
         
         # Footer

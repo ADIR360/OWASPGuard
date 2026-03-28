@@ -21,6 +21,30 @@ const STATUS_COLORS = {
   IGNORED: '#718096',
 }
 
+/* ── SVG Icons for Insights ── */
+const AlertCircle = ({ color }) => (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" />
+  </svg>
+)
+const CheckCircle = ({ color }) => (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M22 11.08V12a10 10 0 11-5.93-9.14" /><polyline points="22 4 12 14.01 9 11.01" />
+  </svg>
+)
+const InfoIcon = ({ color }) => (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="12" cy="12" r="10" /><line x1="12" y1="16" x2="12" y2="12" /><line x1="12" y1="8" x2="12.01" y2="8" />
+  </svg>
+)
+const TrophyIcon = ({ color }) => (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M6 9H4.5a2.5 2.5 0 010-5H6" /><path d="M18 9h1.5a2.5 2.5 0 000-5H18" />
+    <path d="M4 22h16" /><path d="M10 22V8a2 2 0 00-2-2H6v7a5 5 0 005 5" />
+    <path d="M14 22V8a2 2 0 012-2h2v7a5 5 0 01-5 5" />
+  </svg>
+)
+
 export function AnalyticsPage() {
   const { token } = useAuth()
   const [analytics, setAnalytics] = useState(null)
@@ -88,14 +112,14 @@ export function AnalyticsPage() {
   const fixedFindings = stats?.fixed_findings || 0
   const highSev = stats?.high_severity || 0
 
-  // Build insights
+  // Build insights with SVG icons
   const insights = []
   const sevDist = analytics?.severity_distribution || {}
-  if (sevDist.CRITICAL > 0) insights.push({ type: 'critical', text: `${sevDist.CRITICAL} critical vulnerabilities require immediate attention`, icon: '🔴' })
-  if (sevDist.HIGH > 0) insights.push({ type: 'warning', text: `${sevDist.HIGH} high-severity findings need to be addressed soon`, icon: '🟠' })
-  if (fixedFindings > 0) insights.push({ type: 'success', text: `${fixedFindings} vulnerabilities have been resolved`, icon: '✅' })
-  if (openFindings === 0 && totalFindings > 0) insights.push({ type: 'success', text: 'All vulnerabilities have been addressed!', icon: '🎉' })
-  if (totalFindings === 0) insights.push({ type: 'info', text: 'No scan data yet. Run a scan to see analytics.', icon: '📊' })
+  if (sevDist.CRITICAL > 0) insights.push({ type: 'critical', text: `${sevDist.CRITICAL} critical vulnerabilities require immediate attention`, IconComp: AlertCircle, color: '#E53E3E' })
+  if (sevDist.HIGH > 0) insights.push({ type: 'warning', text: `${sevDist.HIGH} high-severity findings need to be addressed soon`, IconComp: AlertCircle, color: '#DD6B20' })
+  if (fixedFindings > 0) insights.push({ type: 'success', text: `${fixedFindings} vulnerabilities have been resolved`, IconComp: CheckCircle, color: '#48bb78' })
+  if (openFindings === 0 && totalFindings > 0) insights.push({ type: 'success', text: 'All vulnerabilities have been addressed!', IconComp: TrophyIcon, color: '#48bb78' })
+  if (totalFindings === 0) insights.push({ type: 'info', text: 'No scan data yet. Run a scan to see analytics.', IconComp: InfoIcon, color: '#718096' })
 
   return (
     <div className="analytics-page">
@@ -207,7 +231,7 @@ export function AnalyticsPage() {
           <div className="analytics-insights-list">
             {insights.map((ins, i) => (
               <div key={i} className={`analytics-insight-item insight-${ins.type}`}>
-                <span className="insight-icon">{ins.icon}</span>
+                <span className="insight-icon"><ins.IconComp color={ins.color} /></span>
                 <span className="insight-text">{ins.text}</span>
               </div>
             ))}

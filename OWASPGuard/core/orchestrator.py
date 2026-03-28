@@ -32,6 +32,22 @@ except ImportError:
     ENTROPY_AVAILABLE = False
     EntropyScanner = None
 
+# Try to import CI/CD scanner
+try:
+    from scanners.cicd_scanner import CICDScanner
+    CICD_AVAILABLE = True
+except ImportError:
+    CICD_AVAILABLE = False
+    CICDScanner = None
+
+# Try to import IaC scanner
+try:
+    from scanners.iac_scanner import IaCScanner
+    IAC_AVAILABLE = True
+except ImportError:
+    IAC_AVAILABLE = False
+    IaCScanner = None
+
 # Try to import context-aware scanner
 try:
     from scanners.context_patterns import run_context_analysis
@@ -169,6 +185,18 @@ class ScanOrchestrator:
         else:
             self.entropy_scanner = None
         
+        # CI/CD scanner
+        if CICD_AVAILABLE and CICDScanner:
+            self.cicd_scanner = CICDScanner()
+        else:
+            self.cicd_scanner = None
+        
+        # IaC scanner
+        if IAC_AVAILABLE and IaCScanner:
+            self.iac_scanner = IaCScanner()
+        else:
+            self.iac_scanner = None
+        
         # Severity scorer and remediation fetcher
         from core.severity_scorer import SeverityScorer
         from core.remediation_fetcher import RemediationFetcher
@@ -226,6 +254,14 @@ class ScanOrchestrator:
         print("\n[*] Phase 4: Post-processing findings")
         self._post_process_findings()
         
+        # Phase 5: CI/CD Pipeline Scanning
+        print("\n[*] Phase 5: CI/CD Pipeline Scanning")
+        self._run_cicd_scan()
+        
+        # Phase 6: Infrastructure-as-Code Scanning
+        print("\n[*] Phase 6: Infrastructure-as-Code Scanning")
+        self._run_iac_scan()
+        
         scan_duration = time.time() - start_time
         self.scan_stats['scan_duration'] = scan_duration
         self.scan_stats['findings_count'] = len(self.findings)
@@ -263,6 +299,20 @@ class ScanOrchestrator:
         self.scan_stats['files_scanned'] = len(files)
         
         if not files:
+            # Diagnostic: log why 0 files were found
+            print(f"[!] SAST: 0 scannable files found in {self.project_path}")
+            print(f"    Allowed extensions: {self.file_loader.allowed_extensions}")
+            print(f"    Languages: {self.languages}")
+            # Try listing what's actually in the directory for debugging
+            try:
+                from pathlib import Path as _P
+                all_in_dir = list(_P(self.project_path).rglob('*'))
+                source_files = [f for f in all_in_dir if f.is_file() and f.suffix in {'.py', '.js', '.jsx', '.ts', '.tsx', '.java', '.go', '.rb', '.php', '.c', '.cpp', '.cs', '.sh'}]
+                print(f"    Total files in dir: {len(all_in_dir)}, Source files: {len(source_files)}")
+                if source_files:
+                    print(f"    Sample source files: {[str(f.name) for f in source_files[:5]]}")
+            except Exception:
+                pass
             return
         
         print(f"[*] Scanning {len(files)} files...")
@@ -277,46 +327,46 @@ class ScanOrchestrator:
                 try:
                     file_findings = self.comprehensive_scanner.scan_file(file_path)
                     findings.extend(file_findings)
-                except:
-                    pass
+                except Exception as e:
+                    print(f"[!] ComprehensiveScanner error on {file_path.name}: {e}")
             
             # Language-specific scanners (fallback)
             if file_path.suffix == '.py' and self.python_scanner:
                 try:
                     file_findings = self.python_scanner.scan_file(file_path)
                     findings.extend(file_findings)
-                except:
-                    pass
+                except Exception as e:
+                    print(f"[!] PythonScanner error on {file_path.name}: {e}")
             elif file_path.suffix in ['.js', '.jsx', '.ts', '.tsx'] and self.js_scanner:
                 try:
                     file_findings = self.js_scanner.scan_file(file_path)
                     findings.extend(file_findings)
-                except:
-                    pass
+                except Exception as e:
+                    print(f"[!] JSScanner error on {file_path.name}: {e}")
             
             # Taint analysis for Python files
             if TAINT_AVAILABLE and run_taint_analysis and file_path.suffix == '.py':
                 try:
                     taint_findings = run_taint_analysis(file_path)
                     findings.extend(taint_findings)
-                except:
-                    pass
+                except Exception:
+                    pass  # Taint analysis is optional, silence errors
             
             # Context-aware analysis for Python files
             if CONTEXT_AVAILABLE and run_context_analysis and file_path.suffix == '.py':
                 try:
                     context_findings = run_context_analysis(file_path)
                     findings.extend(context_findings)
-                except:
-                    pass
+                except Exception:
+                    pass  # Context analysis is optional
             
             # Entropy-based secret detection
             if self.entropy_scanner:
                 try:
                     entropy_findings = self.entropy_scanner.scan_file(file_path)
                     findings.extend(entropy_findings)
-                except:
-                    pass
+                except Exception:
+                    pass  # Entropy scanning is optional
             
             # OWASP Top 10 scanners (comprehensive coverage)
             if self.owasp_scanners:
@@ -333,8 +383,8 @@ class ScanOrchestrator:
                                     except:
                                         finding['remediation'] = finding.get('recommendation', '')
                             findings.extend(owasp_findings)
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            print(f"[!] OWASP {category} scanner error on {file_path.name}: {e}")
 
             # ML-based scoring — uses ±10-line context window
             if self.ml_classifier and findings:
@@ -567,4 +617,34 @@ class ScanOrchestrator:
                 print("[!] Ollama not available — skipping AI verification. Start with: ollama serve")
         except Exception as _ollama_exc:
             print(f"[!] Ollama verification skipped: {_ollama_exc}")
+
+    def _run_cicd_scan(self):
+        """Run CI/CD pipeline scanner on configuration files."""
+        if not self.cicd_scanner:
+            print("[!] CI/CD scanner not available")
+            return
+        try:
+            cicd_findings = self.cicd_scanner.scan_directory(self.project_path)
+            if cicd_findings:
+                self.findings.extend(cicd_findings)
+                print(f"[+] CI/CD scan: {len(cicd_findings)} pipeline security issues found")
+            else:
+                print("[+] CI/CD scan: No pipeline issues found")
+        except Exception as exc:
+            print(f"[!] CI/CD scan error: {exc}")
+
+    def _run_iac_scan(self):
+        """Run Infrastructure-as-Code scanner."""
+        if not self.iac_scanner:
+            print("[!] IaC scanner not available")
+            return
+        try:
+            iac_findings = self.iac_scanner.scan_directory(self.project_path)
+            if iac_findings:
+                self.findings.extend(iac_findings)
+                print(f"[+] IaC scan: {len(iac_findings)} infrastructure issues found")
+            else:
+                print("[+] IaC scan: No infrastructure issues found")
+        except Exception as exc:
+            print(f"[!] IaC scan error: {exc}")
 

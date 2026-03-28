@@ -169,7 +169,7 @@ def _fp_base_query(db: Session):
 # Auto-scan background service
 # ---------------------------------------------------------------------------
 _auto_scan_stop = threading.Event()
-_AUTO_SCAN_INTERVAL = 1800  # 30 minutes between full cycles
+_AUTO_SCAN_INTERVAL = 28800  # 8 hours between full cycles
 
 def _auto_scan_worker():
     """Background thread: scans all repos, all branches, one by one."""
@@ -206,9 +206,12 @@ def _auto_scan_worker():
                         continue
 
                     clone_url = _normalize_github_url(repo_url)
+                    # Use per-repo GitHub token if available
+                    repo_token = repo.github_token or None
+                    auth_url = _inject_token_into_url(clone_url, repo_token) if repo_token else clone_url
                     try:
                         git_repo = git.Repo.clone_from(
-                            url=clone_url, to_path=temp_dir,
+                            url=auth_url, to_path=temp_dir,
                             no_single_branch=True,
                         )
                     except Exception as clone_exc:
@@ -523,6 +526,336 @@ def add_repo(
     db.commit()
     db.refresh(repo)
     return {"id": repo.id, "name": repo.name, "url": repo.url, "platform": repo.platform}
+
+
+# ============================= GITHUB INTEGRATION ===========================
+
+class GitHubConnectRequest(BaseModel):
+    github_token: str = Field(..., description="GitHub Personal Access Token")
+    include_private: bool = Field(default=True)
+
+class WebhookSetupRequest(BaseModel):
+    repo_name: str = Field(..., description="Full repo name (owner/repo)")
+    callback_url: str = Field(..., description="Webhook callback URL")
+
+
+@app.post("/api/github/connect")
+def github_connect(
+    body: GitHubConnectRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """Connect a GitHub account — discovers all repos and registers them."""
+    try:
+        from core.github_integration import list_user_repos
+        repos_data = list_user_repos(body.github_token, body.include_private)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"GitHub API error: {exc}")
+
+    registered = []
+    skipped = []
+    for rd in repos_data:
+        repo_name = rd["name"]
+        existing = db.query(Repository).filter(Repository.name == repo_name).first()
+        if existing:
+            # Update token if not set
+            if not existing.github_token:
+                existing.github_token = body.github_token
+                db.commit()
+            skipped.append(repo_name)
+            continue
+
+        repo = Repository(
+            name=repo_name,
+            url=rd["url"],
+            platform="github",
+            github_token=body.github_token,
+            scan_interval=28800,  # 8 hours default
+        )
+        db.add(repo)
+        registered.append(repo_name)
+
+    db.commit()
+    return {
+        "total_discovered": len(repos_data),
+        "registered": len(registered),
+        "skipped": len(skipped),
+        "repos": [{
+            "name": rd["name"],
+            "url": rd["url"],
+            "private": rd["private"],
+            "language": rd.get("language"),
+            "status": "registered" if rd["name"] in registered else "already_exists",
+        } for rd in repos_data],
+    }
+
+
+@app.get("/api/github/repos")
+def github_list_repos(
+    token: str = Query(..., description="GitHub PAT"),
+    current_user: User = Depends(get_current_user),
+):
+    """Preview repos available with a GitHub token (without registering)."""
+    try:
+        from core.github_integration import list_user_repos
+        return list_user_repos(token)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+
+
+# ============================= WEBHOOKS =====================================
+
+@app.post("/api/webhooks/github")
+async def github_webhook(
+    request_obj: dict,
+    background_tasks: BackgroundTasks,
+    x_github_event: Optional[str] = Header(default=None, alias="X-GitHub-Event"),
+    x_hub_signature_256: Optional[str] = Header(default=None, alias="X-Hub-Signature-256"),
+):
+    """Receive GitHub webhook events and trigger scans."""
+    event_type = x_github_event or "unknown"
+    log.info("[Webhook] Received event: %s", event_type)
+
+    # Extract repo info from payload
+    repo_data = request_obj.get("repository", {})
+    repo_full_name = repo_data.get("full_name", "")
+    clone_url = repo_data.get("clone_url", "")
+
+    if not repo_full_name:
+        raise HTTPException(status_code=400, detail="Missing repository info in webhook payload")
+
+    # Determine the branch to scan
+    branch = None
+    trigger_type = event_type
+
+    if event_type == "push":
+        ref = request_obj.get("ref", "")
+        if ref.startswith("refs/heads/"):
+            branch = ref.replace("refs/heads/", "")
+        trigger_type = "push"
+
+    elif event_type == "pull_request":
+        pr = request_obj.get("pull_request", {})
+        action = request_obj.get("action", "")
+        if action in ("opened", "synchronize", "reopened"):
+            branch = pr.get("head", {}).get("ref", None)
+            trigger_type = f"pr_{action}"
+        else:
+            return {"status": "skipped", "reason": f"PR action '{action}' does not trigger scan"}
+
+    elif event_type in ("merge_group", "check_suite"):
+        branch = request_obj.get("merge_group", {}).get("head_ref")
+        trigger_type = "merge"
+
+    else:
+        return {"status": "skipped", "reason": f"Event '{event_type}' not configured for scanning"}
+
+    # Find or create the repo in the DB
+    db = next(get_db())
+    repo = db.query(Repository).filter(Repository.name == repo_full_name).first()
+    token = repo.github_token if repo else None
+
+    if not repo:
+        repo = Repository(name=repo_full_name, url=clone_url, platform="github")
+        db.add(repo)
+        db.commit()
+        db.refresh(repo)
+
+    # Trigger background scan
+    def _webhook_scan():
+        import time
+        time.sleep(2)  # small delay
+        temp_dir = tempfile.mkdtemp(prefix="owaspguard_webhook_")
+        try:
+            if not GIT_AVAILABLE:
+                log.warning("[Webhook] GitPython not available")
+                return
+
+            scan_url = _normalize_github_url(clone_url)
+            auth_url = _inject_token_into_url(scan_url, token) if token else scan_url
+
+            clone_opts = {"url": auth_url, "to_path": temp_dir, "depth": 1}
+            if branch:
+                clone_opts["branch"] = branch
+
+            try:
+                git.Repo.clone_from(**clone_opts)
+            except Exception as exc:
+                log.warning("[Webhook] Clone failed: %s", exc)
+                return
+
+            results = run_scan_service(
+                project_path=temp_dir,
+                languages=["python", "javascript"],
+                max_workers=4,
+                use_online_cve=True,
+            )
+            safe = _make_json_safe(results)
+            safe_stats = safe.get("stats", {})
+            safe_stats["trigger"] = trigger_type
+            safe_stats["branch"] = branch or "default"
+            safe_stats["webhook"] = True
+
+            try:
+                scan_db = next(get_db())
+                _persist_scan_findings(
+                    safe.get("findings", []), "github", scan_url, safe_stats, scan_db
+                )
+                log.info("[Webhook] Scan complete for %s/%s (%s) — %d findings",
+                         repo_full_name, branch, trigger_type, len(safe.get("findings", [])))
+            except Exception as exc:
+                log.warning("[Webhook] Persist failed: %s", exc)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    background_tasks.add_task(_webhook_scan)
+
+    return {
+        "status": "scan_triggered",
+        "repo": repo_full_name,
+        "branch": branch,
+        "trigger": trigger_type,
+    }
+
+
+# ============================= EXPLOITABILITY ENGINE ========================
+
+@app.post("/api/vulnerabilities/{vuln_id}/exploit-analysis")
+def run_exploit_analysis(
+    vuln_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Run the exploitability engine on a specific finding."""
+    finding = db.query(Finding).filter(Finding.id == vuln_id).first()
+    if not finding:
+        raise HTTPException(status_code=404, detail="Vulnerability not found")
+
+    # Convert to dict for the engine
+    finding_dict = _finding_to_dict(finding)
+
+    try:
+        from core.exploitability_engine import analyze_exploitability, run_exploit_verification
+
+        # Step 1: Generate exploit analysis
+        analysis = analyze_exploitability(finding_dict, use_llm=True)
+
+        # Step 2: Verify through AI SAST
+        analysis = run_exploit_verification(finding_dict, analysis)
+
+        # Step 3: Persist results
+        finding.exploit_analysis = _make_json_safe(analysis)
+        finding.exploit_confirmed = analysis.get("final_verdict") == "TRUE_POSITIVE" or (
+            analysis.get("exploitable") is True and analysis.get("confidence", 0) >= 0.7
+        )
+        db.commit()
+
+        return {
+            "vuln_id": vuln_id,
+            "analysis": _make_json_safe(analysis),
+            "exploit_confirmed": finding.exploit_confirmed,
+        }
+    except Exception as exc:
+        log.exception("[ExploitEngine] Analysis failed for finding %d", vuln_id)
+        raise HTTPException(status_code=500, detail=f"Exploit analysis failed: {exc}")
+
+
+@app.get("/api/vulnerabilities/{vuln_id}/exploit-analysis")
+def get_exploit_analysis(
+    vuln_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Get the existing exploit analysis for a finding."""
+    finding = db.query(Finding).filter(Finding.id == vuln_id).first()
+    if not finding:
+        raise HTTPException(status_code=404, detail="Vulnerability not found")
+
+    return {
+        "vuln_id": vuln_id,
+        "analysis": finding.exploit_analysis,
+        "exploit_confirmed": finding.exploit_confirmed,
+        "has_analysis": finding.exploit_analysis is not None,
+    }
+
+
+# ============================= DASHBOARD FINDINGS ===========================
+
+@app.get("/api/dashboard/findings")
+def dashboard_findings(
+    limit: int = Query(500, ge=1, le=2000),
+    offset: int = Query(0, ge=0),
+    severity: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    scan_type: Optional[str] = Query(None),
+    repo_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Return all findings across all scans for the dashboard initial load."""
+    q = _fp_base_query(db)
+    if severity:
+        q = q.filter(Finding.severity == severity.upper())
+    if status:
+        q = q.filter(Finding.status == status.upper())
+    if scan_type:
+        q = q.filter(Finding.scan_type == scan_type.upper())
+    if repo_id:
+        q = q.filter(Finding.repo_id == repo_id)
+    total = q.count()
+    findings = q.order_by(Finding.last_seen.desc()).offset(offset).limit(limit).all()
+
+    # Severity summary
+    sev_counts = {}
+    base_q = _fp_base_query(db)
+    if repo_id:
+        base_q = base_q.filter(Finding.repo_id == repo_id)
+    for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]:
+        sev_counts[sev] = base_q.filter(Finding.severity == sev).count()
+
+    return {
+        "total": total,
+        "severity_summary": sev_counts,
+        "findings": [_finding_to_dict(f) for f in findings],
+    }
+
+
+@app.get("/api/repos/{repo_id}/findings")
+def repo_findings(
+    repo_id: int,
+    limit: int = Query(500, ge=1, le=2000),
+    offset: int = Query(0, ge=0),
+    severity: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Return all findings for a specific repository with severity summary."""
+    repo = db.query(Repository).filter(Repository.id == repo_id).first()
+    if not repo:
+        raise HTTPException(status_code=404, detail="Repository not found")
+
+    q = _fp_base_query(db).filter(Finding.repo_id == repo_id)
+    if severity:
+        q = q.filter(Finding.severity == severity.upper())
+    total = q.count()
+    findings = q.order_by(Finding.last_seen.desc()).offset(offset).limit(limit).all()
+
+    # Severity summary
+    sev_base = _fp_base_query(db).filter(Finding.repo_id == repo_id)
+    sev_counts = {}
+    for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]:
+        sev_counts[sev] = sev_base.filter(Finding.severity == sev).count()
+
+    return {
+        "repo_id": repo_id,
+        "repo_name": repo.name,
+        "last_scan": repo.last_scan.isoformat() if repo.last_scan else None,
+        "total": total,
+        "severity_summary": sev_counts,
+        "findings": [_finding_to_dict(f) for f in findings],
+    }
 
 
 # ============================= SCAN ========================================
@@ -931,6 +1264,8 @@ def _finding_to_dict(f: Finding) -> dict:
         "secure_fix": f.secure_fix,
         "package": f.package,
         "version": f.version,
+        "exploit_analysis": f.exploit_analysis,
+        "exploit_confirmed": f.exploit_confirmed,
     }
 
 
