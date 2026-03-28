@@ -1,4 +1,4 @@
-<![CDATA[<div align="center">
+<div align="center">
 
 # 🛡️ OWASPGuard
 
@@ -903,4 +903,4 @@ Contributions are welcome! Here's how to get started:
 [⬆ Back to Top](#️-owaspguard)
 
 </div>
-]]>
+
