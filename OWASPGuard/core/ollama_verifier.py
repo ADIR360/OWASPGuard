@@ -91,7 +91,7 @@ def _call_ollama(model: str, prompt: str) -> str:
 # ---------------------------------------------------------------------------
 
 def _build_prompt(finding: dict) -> str:
-    """Build a structured prompt for a single finding."""
+    """Build a world-class structured prompt for per-finding AI verification."""
     snippet     = finding.get("context_window") or finding.get("line_content") or finding.get("code_snippet", "")
     vuln_type   = finding.get("type", finding.get("vuln_type", "unknown"))
     description = finding.get("description", "")
@@ -100,36 +100,136 @@ def _build_prompt(finding: dict) -> str:
     line_num    = finding.get("line_number", "?")
     ml_conf     = finding.get("ml_confidence")
     ml_str      = f"{float(ml_conf)*100:.0f}%" if ml_conf is not None else "N/A"
+    scan_type   = finding.get("scan_type", "")
+    rule_id     = finding.get("rule_id", "")
+    severity    = finding.get("severity", "MEDIUM")
+    package     = finding.get("package", "")
+    cve_id      = finding.get("cve_id", "")
 
-    return f"""You are an expert application security engineer performing SAST code review.
+    # Build metadata section
+    meta_parts = []
+    if scan_type:
+        meta_parts.append(f"  Scan Type    : {scan_type}")
+    if rule_id:
+        meta_parts.append(f"  Rule ID      : {rule_id}")
+    if package:
+        meta_parts.append(f"  Package      : {package} v{finding.get('version', '?')}")
+    if cve_id:
+        meta_parts.append(f"  CVE/GHSA     : {cve_id}")
+    extra_meta = "\n".join(meta_parts)
 
-FINDING:
-  File        : {file_path}:{line_num}
-  Type        : {vuln_type}
-  OWASP       : {owasp}
-  Description : {description}
+    return f"""You are a Principal Application Security Engineer with 15+ years of experience in vulnerability assessment, penetration testing, and secure code review. You have deep expertise in OWASP Top 10, CWE taxonomy, and real-world exploitation techniques.
+
+You are performing a per-finding security code review for OWASPGuard, an automated SAST platform. Your role is critical: you are the final human-equivalent judge that determines whether each automated finding is a real vulnerability or a false positive. Your accuracy directly impacts developer trust in the tool.
+
+═══════════════════════════════════════════════════════════════
+FINDING UNDER REVIEW
+═══════════════════════════════════════════════════════════════
+  File         : {file_path}:{line_num}
+  Type         : {vuln_type}
+  Severity     : {severity}
+  OWASP        : {owasp}
+  Description  : {description}
   ML Confidence: {ml_str}
+{extra_meta}
 
-CODE (with context):
+═══════════════════════════════════════════════════════════════
+CODE CONTEXT (surrounding lines)
+═══════════════════════════════════════════════════════════════
 ```
-{snippet[:2500]}
+{snippet[:2500] if snippet else '(No code available — this may be a dependency or configuration finding)'}
 ```
 
-TASK: Determine if this is a TRUE POSITIVE vulnerability or a FALSE POSITIVE.
+═══════════════════════════════════════════════════════════════
+YOUR ANALYSIS METHODOLOGY
+═══════════════════════════════════════════════════════════════
 
-Look for:
-- Is user-controlled input flowing to a dangerous sink WITHOUT sanitization?
-- Is there effective input validation, parameterized queries, or safe APIs present?
-- Is this code actually reachable and exploitable?
+Perform the following analysis IN ORDER. Each step must inform your final verdict:
 
-Respond ONLY with valid JSON, nothing else:
+STEP 1 — SOURCE IDENTIFICATION:
+  • Identify every SOURCE of user-controlled input in the code context
+  • Sources include: request parameters (query, body, headers, cookies), file uploads,
+    database reads that originated from user input, environment variables in some contexts,
+    URL path segments, WebSocket messages, deserialized data
+  • If there is NO user-controlled source visible in the code → strong FP signal
+
+STEP 2 — SINK IDENTIFICATION:
+  • Identify the dangerous SINK (the operation that could cause harm)
+  • Sinks by vulnerability type:
+    - Injection (SQLi/CMDi): cursor.execute(), os.system(), subprocess.*, eval(), exec()
+    - XSS: innerHTML, document.write(), template rendering without escaping
+    - Path Traversal: open(), os.path.join() with user input, file read/write
+    - SSRF: requests.get(), urllib.urlopen(), fetch() with user-controlled URL
+    - Deserialization: pickle.loads(), yaml.load(), JSON.parse() of untrusted data
+    - Crypto: md5(), sha1(), DES, RC4, Math.random() for security purposes
+  • If there is NO dangerous sink → strong FP signal
+
+STEP 3 — DATA FLOW ANALYSIS (Taint Tracking):
+  • Trace the data flow from SOURCE to SINK through every intermediate step
+  • Check for SANITIZERS, VALIDATORS, or TRANSFORMATIONS along the path:
+    - SQL: parameterized queries (%s with args tuple, ?, SQLAlchemy ORM, Django ORM)
+    - XSS: html.escape(), markupsafe.escape(), template auto-escaping (Jinja2, React JSX)
+    - Command: shlex.quote(), subprocess with list args (NOT shell=True), allowlists
+    - Path: os.path.basename(), os.path.realpath() + startswith() check, chroot
+    - SSRF: URL allowlists, domain validation, requests to hardcoded URLs only
+  • ONE effective sanitizer on the data path = FALSE POSITIVE
+
+STEP 4 — CONTEXT & REACHABILITY:
+  • Is this code in a test file, mock, example, documentation, or dead code?
+  • Is the function actually called in the application's execution path?
+  • Does the framework provide built-in protections? (Django ORM = no SQLi, React JSX = no XSS)
+  • Are there middleware, decorators, or global filters that sanitize input?
+
+STEP 5 — SPECIAL CASES:
+  • Hardcoded secrets: Is the "secret" actually a placeholder, example, or test fixture?
+  • Weak crypto: Is the weak algorithm used for security (BAD) or just checksums/caching (OK)?
+  • SCA/Dependencies: Does the installed version actually fall within the affected range?
+  • CI/CD issues: Is the dangerous pattern actually exposed to untrusted input in practice?
+  • IaC issues: Is this a development/local config or a production deployment?
+
+═══════════════════════════════════════════════════════════════
+VERDICT CRITERIA (strict rules you MUST follow)
+═══════════════════════════════════════════════════════════════
+
+TRUE_POSITIVE — ALL of these must be true:
+  ✓ User-controlled input flows to a dangerous sink
+  ✓ No effective sanitization exists on the data path
+  ✓ The code path is reachable in production
+  ✓ Exploitation would cause real security impact
+
+FALSE_POSITIVE — ANY of these makes it a FP:
+  ✗ No user-controlled input reaches the sink
+  ✗ Effective sanitization/validation is present (parameterized queries, escaping, etc.)
+  ✗ The code is in tests, mocks, examples, or documentation
+  ✗ Framework provides built-in protection that the scanner didn't recognize
+  ✗ The "vulnerability" is a safe pattern misidentified by regex matching
+  ✗ The weak crypto/secret is used for non-security purposes
+
+UNCERTAIN — Use ONLY when:
+  ? The code context is insufficient to determine data flow
+  ? The vulnerability depends on runtime configuration not visible in code
+  ? The finding spans multiple files and you can only see a fragment
+
+═══════════════════════════════════════════════════════════════
+CONFIDENCE CALIBRATION
+═══════════════════════════════════════════════════════════════
+  0.95-1.00 : Conclusive — clear exploit path OR clear safe pattern, no ambiguity
+  0.80-0.94 : Strong — high confidence with minor uncertainty about edge cases
+  0.60-0.79 : Moderate — reasonable assessment but missing some context
+  0.40-0.59 : Weak — limited code context, educated guess
+  0.00-0.39 : Very weak — insufficient information, near-random
+
+═══════════════════════════════════════════════════════════════
+RESPONSE FORMAT (respond with ONLY this JSON, nothing else)
+═══════════════════════════════════════════════════════════════
 {{
   "verdict": "TRUE_POSITIVE",
   "confidence": 0.92,
-  "reasoning": "User input from request.args flows directly to cursor.execute() with no parameterization."
+  "reasoning": "One clear sentence explaining your verdict with specific code evidence. Example: 'User input from request.args[\"id\"] flows directly to cursor.execute() on line 42 with string formatting, bypassing parameterization.'"
 }}
 
-verdict must be exactly one of: TRUE_POSITIVE, FALSE_POSITIVE, UNCERTAIN"""
+verdict must be exactly one of: TRUE_POSITIVE, FALSE_POSITIVE, UNCERTAIN
+Do NOT include any text before or after the JSON object."""
 
 
 def _parse_json_response(text: str) -> dict:
@@ -197,11 +297,14 @@ def verify_findings_with_ollama(
 
     log.info("[Ollama] Starting per-finding verification with %s...", model)
 
-    # Select candidates (skip very-low confidence findings that are clearly safe)
+    # Select candidates — verify all findings that don't already have a verdict
     candidates = []
     for f in findings:
+        # Skip findings that already have an AI verdict (e.g., from a prior scan)
+        if f.get("ai_verdict") and f.get("ai_verdict") != "UNCERTAIN":
+            continue
         ml_conf = f.get("ml_confidence")
-        # Include if: no ML score, or ML score >= threshold
+        # Include if: no ML score (SCA/IaC/CI/CD), or ML score >= threshold
         if ml_conf is None or float(ml_conf) >= _MIN_ML_CONFIDENCE:
             candidates.append(f)
 

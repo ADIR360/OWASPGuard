@@ -250,7 +250,7 @@ class ScanOrchestrator:
         print("\n[*] Phase 3: Configuration & Secrets Scanning")
         self._run_config_scan()
         
-        # Phase 4: Post-processing
+        # Phase 4: Post-processing (OWASP mapping, severity, dedup — NO AI yet)
         print("\n[*] Phase 4: Post-processing findings")
         self._post_process_findings()
         
@@ -261,6 +261,10 @@ class ScanOrchestrator:
         # Phase 6: Infrastructure-as-Code Scanning
         print("\n[*] Phase 6: Infrastructure-as-Code Scanning")
         self._run_iac_scan()
+        
+        # Phase 7: AI Verification (runs on ALL findings from ALL phases)
+        print("\n[*] Phase 7: AI Verification")
+        self._run_ai_verification()
         
         scan_duration = time.time() - start_time
         self.scan_stats['scan_duration'] = scan_duration
@@ -606,11 +610,20 @@ class ScanOrchestrator:
         # Sort by severity score (highest first)
         self.findings.sort(key=lambda x: x.get('severity_score', 0), reverse=True)
 
-        # AI verification via Ollama (optional — skipped gracefully if daemon is not running)
+    def _run_ai_verification(self):
+        """Run Ollama AI verification on ALL findings from all phases.
+        
+        This runs AFTER all scanning phases (SAST, SCA, Config, CI/CD, IaC)
+        so every finding gets AI analysis — not just SAST findings.
+        """
+        if not self.findings:
+            print("[*] No findings to verify")
+            return
+        
         try:
             from core.ollama_verifier import _ensure_ollama_running, verify_findings_with_ollama
             if _ensure_ollama_running():
-                print("[*] Running Ollama AI verification on findings...")
+                print(f"[*] Running Ollama AI verification on {len(self.findings)} findings...")
                 self.findings = verify_findings_with_ollama(self.findings)
                 print("[+] Ollama verification complete")
             else:
