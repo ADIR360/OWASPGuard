@@ -17,8 +17,6 @@ const SEVERITY_COLORS = {
 
 const STATUS_COLORS = {
   OPEN: '#E53E3E',
-  FIXED: '#48bb78',
-  IGNORED: '#718096',
 }
 
 /* ── SVG Icons for Insights ── */
@@ -109,15 +107,12 @@ export function AnalyticsPage() {
 
   const totalFindings = stats?.total_findings || 0
   const openFindings = stats?.open_findings || 0
-  const fixedFindings = stats?.fixed_findings || 0
   const highSev = stats?.high_severity || 0
 
-  // Build insights with SVG icons
   const insights = []
   const sevDist = analytics?.severity_distribution || {}
   if (sevDist.CRITICAL > 0) insights.push({ type: 'critical', text: `${sevDist.CRITICAL} critical vulnerabilities require immediate attention`, IconComp: AlertCircle, color: '#E53E3E' })
   if (sevDist.HIGH > 0) insights.push({ type: 'warning', text: `${sevDist.HIGH} high-severity findings need to be addressed soon`, IconComp: AlertCircle, color: '#DD6B20' })
-  if (fixedFindings > 0) insights.push({ type: 'success', text: `${fixedFindings} vulnerabilities have been resolved`, IconComp: CheckCircle, color: '#48bb78' })
   if (openFindings === 0 && totalFindings > 0) insights.push({ type: 'success', text: 'All vulnerabilities have been addressed!', IconComp: TrophyIcon, color: '#48bb78' })
   if (totalFindings === 0) insights.push({ type: 'info', text: 'No scan data yet. Run a scan to see analytics.', IconComp: InfoIcon, color: '#718096' })
 
@@ -137,10 +132,6 @@ export function AnalyticsPage() {
         <div className="analytics-stat-card">
           <span className="analytics-stat-label">Open</span>
           <span className="analytics-stat-value" style={{ color: '#E53E3E' }}>{openFindings}</span>
-        </div>
-        <div className="analytics-stat-card">
-          <span className="analytics-stat-label">Fixed</span>
-          <span className="analytics-stat-value" style={{ color: '#48bb78' }}>{fixedFindings}</span>
         </div>
         <div className="analytics-stat-card">
           <span className="analytics-stat-label">Critical + High</span>

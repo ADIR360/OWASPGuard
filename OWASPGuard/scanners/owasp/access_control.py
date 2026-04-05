@@ -21,19 +21,25 @@ class AccessControlScanner:
         """Scan for access control issues"""
         findings = []
         
+        # Skip non-source files — JSX/TSX frontend components don't have server-side
+        # access control issues like path traversal or IDOR.
+        ext = file_path.suffix.lower()
+        if ext in ('.jsx', '.tsx', '.css', '.scss', '.html', '.svg', '.md', '.json'):
+            return []
+        
         try:
             with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
                 content = f.read()
         except:
             return []
         
-        # Pattern 1: Routes without authentication
+        # Pattern 1: Routes without authentication (server-side only)
         findings.extend(self._check_unprotected_routes(content, file_path))
         
         # Pattern 2: Direct object access without authorization
         findings.extend(self._check_idor(content, file_path))
         
-        # Pattern 3: Path traversal
+        # Pattern 3: Path traversal (only when user input reaches file operations)
         findings.extend(self._check_path_traversal(content, file_path))
         
         # Pattern 4: Missing CSRF protection

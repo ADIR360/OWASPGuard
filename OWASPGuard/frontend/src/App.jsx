@@ -15,10 +15,17 @@ import { AnalyticsPage } from './components/AnalyticsPage'
 import { useAuth } from './components/AuthContext'
 import { runScan, getApiBase, downloadPdfReport } from './api'
 
-/* Filter: exclude high-confidence false positives (>79% AI confidence) */
+/* Filter: exclude (1) FPs >60% AI confidence, (2) unverified low-ML findings, (3) FIXED/IGNORED statuses */
 function filterFalsePositives(findings) {
   return findings.filter(f => {
-    if (f.ai_verdict === 'FALSE_POSITIVE' && f.ai_confidence != null && f.ai_confidence > 0.79) {
+    // Exclude FIXED and IGNORED — only show OPEN findings
+    if (f.status === 'FIXED' || f.status === 'IGNORED') return false
+    // Exclude AI-confirmed false positives
+    if (f.ai_verdict === 'FALSE_POSITIVE' && f.ai_confidence != null && f.ai_confidence > 0.60) {
+      return false
+    }
+    // Exclude unverified findings with low ML confidence
+    if (!f.ai_verdict && f.ml_confidence != null && f.ml_confidence < 0.40) {
       return false
     }
     return true
@@ -70,22 +77,33 @@ function Dashboard() {
 
 
 
+  const refreshDashboard = useCallback(() => {
+    if (!token) return
+    const headers = { Authorization: `Bearer ${token}` }
+    const base = getApiBase()
+    fetch(`${base}/dashboard/findings`, { headers })
+      .then(r => r.ok ? r.json() : Promise.reject())
+      .then(data => setFindings(filterFalsePositives(data.findings || [])))
+      .catch(() => {})
+    fetch(`${base}/stats`, { headers })
+      .then(r => r.ok ? r.json() : Promise.reject())
+      .then(data => setStats(data))
+      .catch(() => {})
+  }, [token])
+
   const handleScan = useCallback(async (options) => {
     setLoading(true)
     setError(null)
     try {
-      const result = await runScan(undefined, options)
-      // Apply false positive filter before storing
-      const rawFindings = result.findings || []
-      setFindings(filterFalsePositives(rawFindings))
-      setStats(result.stats || {})
-      setCategorized(result.categorized || {})
+      await runScan(undefined, options, token)
+      // Re-fetch ALL findings from DB (not just this scan's results)
+      refreshDashboard()
     } catch (err) {
       setError(err.message || 'Scan failed')
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [token, refreshDashboard])
 
   const handleExportPdf = useCallback(async () => {
     if (!findings.length) return

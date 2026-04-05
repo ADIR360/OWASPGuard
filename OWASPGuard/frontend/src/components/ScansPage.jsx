@@ -38,7 +38,7 @@ export function ScansPage() {
   const [search, setSearch] = useState('')
 
   useEffect(() => {
-    fetchScans()
+    if (token) fetchScans()
   }, [token])
 
   const fetchScans = async () => {
@@ -82,13 +82,19 @@ export function ScansPage() {
   const formatDate = (iso) => {
     if (!iso) return '\u2014'
     const d = new Date(iso)
-    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) +
-      ', ' + d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })
+    const now = new Date()
+    const diffMs = now - d
+    const hours = Math.floor(diffMs / 3600000)
+    const days = Math.floor(diffMs / 86400000)
+    if (hours < 1) return 'Just now'
+    if (hours < 24) return `${hours}h ago`
+    if (days < 7) return `${days}d ago`
+    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
   }
 
   const getStatusBadge = (status) => {
     const s = (status || '').toLowerCase()
-    if (s === 'done' || s === 'success' || s === 'completed') return { cls: 'status-success', label: 'Success', Icon: CheckIcon }
+    if (s === 'done' || s === 'success' || s === 'completed') return { cls: 'status-success', label: 'Completed', Icon: CheckIcon }
     if (s === 'running' || s === 'in_progress') return { cls: 'status-running', label: 'Running', Icon: ClockIcon }
     if (s === 'failed' || s === 'error') return { cls: 'status-failed', label: 'Failed', Icon: XIcon }
     return { cls: 'status-default', label: status || 'Unknown', Icon: () => <span style={{display:'inline-block',width:6,height:6,borderRadius:'50%',background:'#718096'}} /> }
@@ -97,7 +103,12 @@ export function ScansPage() {
   return (
     <div className="scans-page">
       <div className="scans-header">
-        <h1 className="scans-title">Scans History</h1>
+        <div>
+          <h1 className="scans-title">Scan History</h1>
+          <p style={{ margin: '4px 0 0', color: '#718096', fontSize: '0.9rem' }}>
+            {scans.length} scan{scans.length !== 1 ? 's' : ''} recorded
+          </p>
+        </div>
         <div className="scans-header-actions">
           <div className="scans-search-wrap">
             <span className="scans-search-icon"><SearchIcon /></span>
@@ -109,7 +120,7 @@ export function ScansPage() {
               onChange={e => setSearch(e.target.value)}
             />
           </div>
-          <button className="scans-new-btn" onClick={() => window.location.href = '/'}>
+          <button className="scans-new-btn" onClick={() => window.location.href = '/repos'}>
             + New Scan
           </button>
         </div>
@@ -123,7 +134,7 @@ export function ScansPage() {
         <div className="scans-empty">
           <span className="scans-empty-icon"><ClipboardIcon /></span>
           <h3>No scans found</h3>
-          <p>{search ? 'Try a different search query' : 'Run your first scan from the Dashboard'}</p>
+          <p>{search ? 'Try a different search query' : 'Run your first scan from Repositories'}</p>
         </div>
       ) : (
         <div className="scans-table-wrap">
@@ -139,17 +150,22 @@ export function ScansPage() {
                 <th>Medium</th>
                 <th>Low</th>
                 <th>Total</th>
-                <th>Date/Time</th>
+                <th>Date</th>
               </tr>
             </thead>
             <tbody>
               {filteredScans.map(s => {
                 const st = getStatusBadge(s.status)
                 const sev = s.severity || {}
+                const total = s.total_vulnerabilities || (
+                  (sev.CRITICAL || 0) + (sev.HIGH || 0) + (sev.MEDIUM || 0) + (sev.LOW || 0) + (sev.INFO || 0)
+                )
                 return (
                   <tr key={s.id} className="scans-row">
                     <td className="scan-id">S-{s.id}</td>
-                    <td className="scan-repo">{s.repo || s.source || '\u2014'}</td>
+                    <td className="scan-repo" title={s.repo || s.source || ''}>
+                      {s.repo || s.source || '\u2014'}
+                    </td>
                     <td>
                       <span className={`scan-status-badge ${st.cls}`}>
                         <span className="scan-status-icon"><st.Icon /></span> {st.label}
@@ -161,9 +177,7 @@ export function ScansPage() {
                     <td><span className="sev-badge sev-medium">{sev.MEDIUM || 0}</span></td>
                     <td><span className="sev-badge sev-low">{sev.LOW || 0}</span></td>
                     <td>
-                      <span className="scan-findings-count">
-                        {s.total_vulnerabilities ?? s.total_vulns ?? 0}
-                      </span>
+                      <span className="scan-findings-count">{total}</span>
                     </td>
                     <td className="scan-date">{formatDate(s.started_at || s.finished_at)}</td>
                   </tr>

@@ -1,6 +1,6 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { useAuth } from './AuthContext'
-import { getApiBase } from '../api'
+import { getApiBase, runScan, connectGitHub } from '../api'
 import { VulnerabilityModal } from './VulnerabilityModal'
 
 /* ── SVG Icons ── */
@@ -28,6 +28,17 @@ const ArrowLeftIcon = () => (
     <line x1="19" y1="12" x2="5" y2="12" /><polyline points="12 19 5 12 12 5" />
   </svg>
 )
+const LinkIcon = () => (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71" />
+    <path d="M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71" />
+  </svg>
+)
+const ScanIcon = () => (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" />
+  </svg>
+)
 
 export function RepositoriesPage() {
   const { token, user } = useAuth()
@@ -38,6 +49,12 @@ export function RepositoriesPage() {
   const [newRepoUrl, setNewRepoUrl] = useState('')
   const [adding, setAdding] = useState(false)
 
+  // GitHub connect state
+  const [showConnectForm, setShowConnectForm] = useState(false)
+  const [githubPat, setGithubPat] = useState('')
+  const [connecting, setConnecting] = useState(false)
+  const [connectResult, setConnectResult] = useState(null)
+
   // Detail view state
   const [selectedRepo, setSelectedRepo] = useState(null)
   const [repoFindings, setRepoFindings] = useState([])
@@ -46,9 +63,27 @@ export function RepositoriesPage() {
   const [selectedVulnId, setSelectedVulnId] = useState(null)
   const [selectedVulnData, setSelectedVulnData] = useState(null)
 
+  // Custom scan state
+  const [showCustomScan, setShowCustomScan] = useState(false)
+  const [customScanUrl, setCustomScanUrl] = useState('')
+  const [customScanBranch, setCustomScanBranch] = useState('')
+  const [customScanToken, setCustomScanToken] = useState('')
+  const [scanning, setScanning] = useState(false)
+  const [scanProgress, setScanProgress] = useState(0)
+  const [scanPhase, setScanPhase] = useState('')
+  const [scanResults, setScanResults] = useState(null)
+  const scanTimerRef = useRef(null)
+
   useEffect(() => {
     fetchRepos()
   }, [token])
+
+  // Cleanup scan timer on unmount
+  useEffect(() => {
+    return () => {
+      if (scanTimerRef.current) clearInterval(scanTimerRef.current)
+    }
+  }, [])
 
   const fetchRepos = async () => {
     setLoading(true)
@@ -95,6 +130,24 @@ export function RepositoriesPage() {
     }
   }
 
+  const handleGitHubConnect = async (e) => {
+    e.preventDefault()
+    if (!githubPat.trim()) return
+    setConnecting(true)
+    setError(null)
+    setConnectResult(null)
+    try {
+      const result = await connectGitHub(token, githubPat.trim())
+      setConnectResult(result)
+      setGithubPat('')
+      fetchRepos() // Refresh repos list
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setConnecting(false)
+    }
+  }
+
   const handleRepoClick = async (repo) => {
     setSelectedRepo(repo)
     setDetailLoading(true)
@@ -125,6 +178,64 @@ export function RepositoriesPage() {
     }
   }
 
+  // ── Custom Scan Handler ──
+  const handleCustomScan = async (e) => {
+    e.preventDefault()
+    if (!customScanUrl.trim()) return
+    setScanning(true)
+    setScanProgress(0)
+    setScanPhase('Cloning repository...')
+    setScanResults(null)
+    setError(null)
+
+    // Simulated progress updates
+    const phases = [
+      { at: 5, text: 'Cloning repository...' },
+      { at: 15, text: 'Scanning for vulnerabilities...' },
+      { at: 30, text: 'Running SAST analysis...' },
+      { at: 45, text: 'Checking dependencies (SCA)...' },
+      { at: 60, text: 'Running entropy analysis...' },
+      { at: 70, text: 'Checking Docker/CI configurations...' },
+      { at: 80, text: 'AI verification in progress...' },
+      { at: 90, text: 'Generating results...' },
+    ]
+    let phaseIdx = 0
+    scanTimerRef.current = setInterval(() => {
+      setScanProgress(prev => {
+        const next = Math.min(prev + 1.5, 95)
+        if (phaseIdx < phases.length && next >= phases[phaseIdx].at) {
+          setScanPhase(phases[phaseIdx].text)
+          phaseIdx++
+        }
+        return next
+      })
+    }, 500)
+
+    try {
+      const result = await runScan(undefined, {
+        mode: 'github',
+        repoUrl: customScanUrl.trim(),
+        branch: customScanBranch.trim() || undefined,
+        githubToken: customScanToken.trim() || undefined,
+        languages: ['python', 'javascript'],
+        maxWorkers: 4,
+        useOnlineCve: true,
+      }, token)
+      clearInterval(scanTimerRef.current)
+      setScanProgress(100)
+      setScanPhase('Scan complete!')
+      setScanResults(result)
+      fetchRepos() // Refresh to get updated scan counts
+    } catch (err) {
+      clearInterval(scanTimerRef.current)
+      setScanProgress(0)
+      setScanPhase('')
+      setError(err.message)
+    } finally {
+      setScanning(false)
+    }
+  }
+
   const formatDate = (iso) => {
     if (!iso) return 'Never'
     const d = new Date(iso)
@@ -140,9 +251,107 @@ export function RepositoriesPage() {
     return d.toLocaleDateString()
   }
 
-  const isAdmin = user?.role === 'ADMIN'
+  const isAdminOrDev = user?.role === 'ADMIN' || user?.role === 'DEVELOPER'
 
-  // DETAIL VIEW
+  // ════════ CUSTOM SCAN RESULTS VIEW ════════
+  if (scanResults) {
+    const findings = scanResults.findings || []
+    const stats = scanResults.stats || {}
+    const sevCounts = {}
+    findings.forEach(f => {
+      const sev = (f.severity || 'INFO').toUpperCase()
+      sevCounts[sev] = (sevCounts[sev] || 0) + 1
+    })
+
+    return (
+      <div className="repos-page">
+        <div className="repos-header">
+          <div>
+            <button className="repos-back-btn" onClick={() => { setScanResults(null); setShowCustomScan(false) }}>
+              <ArrowLeftIcon /> Back to Repositories
+            </button>
+            <h1 className="repos-title">Scan Results</h1>
+            <p className="repos-subtitle">
+              {customScanUrl} &middot; {findings.length} finding{findings.length !== 1 ? 's' : ''} &middot;
+              {stats.scan_duration ? ` ${stats.scan_duration.toFixed(1)}s` : ''} &middot;
+              {stats.files_scanned ? ` ${stats.files_scanned} files scanned` : ''}
+            </p>
+          </div>
+        </div>
+
+        <div className="summary-cards" style={{ marginBottom: 24 }}>
+          {[
+            { label: 'Total', value: findings.length, color: '#3182ce', className: 'card-total' },
+            { label: 'Critical', value: sevCounts.CRITICAL || 0, color: '#e53e3e', className: 'card-critical' },
+            { label: 'High', value: sevCounts.HIGH || 0, color: '#dd6b20', className: 'card-high' },
+            { label: 'Medium', value: sevCounts.MEDIUM || 0, color: '#d69e2e', className: 'card-medium' },
+            { label: 'Low', value: sevCounts.LOW || 0, color: '#38a169', className: 'card-low' },
+          ].map((card) => (
+            <div key={card.label} className={`card ${card.className}`} style={{ borderLeft: `3px solid ${card.color}` }}>
+              <span className="card-label">{card.label}</span>
+              <span className="card-value">{card.value}</span>
+            </div>
+          ))}
+        </div>
+
+        {findings.length === 0 ? (
+          <div className="repos-empty">
+            <span className="repos-empty-icon"><CheckCircleIcon /></span>
+            <h3>No vulnerabilities found</h3>
+            <p>This scan returned no findings — looks clean!</p>
+          </div>
+        ) : (
+          <section className="violations-panel">
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Severity</th>
+                    <th>OWASP</th>
+                    <th>File</th>
+                    <th>Line</th>
+                    <th>Description</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {findings.slice(0, 500).map((f, i) => (
+                    <tr key={f.id || i} className="clickable-row" onClick={() => handleFindingClick(f)}>
+                      <td>
+                        <span className={`badge severity-${(f.severity || 'info').toLowerCase()}`}>
+                          {(f.severity || 'N/A').toUpperCase()}
+                        </span>
+                      </td>
+                      <td>{f.owasp_category || 'N/A'}</td>
+                      <td className="file-cell">
+                        {(f.file_path || '').split(/[/\\]/).pop() || 'N/A'}
+                      </td>
+                      <td>{f.line_number ?? 'N/A'}</td>
+                      <td className="desc-cell">
+                        {((f.description || '').length > 80
+                          ? (f.description || '').slice(0, 80) + '\u2026'
+                          : f.description || 'N/A')}
+                      </td>
+                      <td className="arrow-cell">&rarr;</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
+
+        {selectedVulnId && (
+          <VulnerabilityModal vulnId={selectedVulnId} onClose={() => setSelectedVulnId(null)} />
+        )}
+        {selectedVulnData && (
+          <VulnerabilityModal vulnData={selectedVulnData} onClose={() => setSelectedVulnData(null)} />
+        )}
+      </div>
+    )
+  }
+
+  // ════════ DETAIL VIEW ════════
   if (selectedRepo) {
     const totalFindings = repoFindings.length
     const sevCounts = repoSeverity
@@ -156,6 +365,7 @@ export function RepositoriesPage() {
             <h1 className="repos-title">{selectedRepo.name}</h1>
             <p className="repos-subtitle">
               Last scanned: {formatDate(selectedRepo.last_scan)} &middot; {totalFindings} finding{totalFindings !== 1 ? 's' : ''}
+              &middot; {selectedRepo.scan_count || 0} scan{(selectedRepo.scan_count || 0) !== 1 ? 's' : ''} total
             </p>
           </div>
         </div>
@@ -234,7 +444,7 @@ export function RepositoriesPage() {
     )
   }
 
-  // LIST VIEW
+  // ════════ LIST VIEW ════════
   return (
     <div className="repos-page">
       <div className="repos-header">
@@ -242,15 +452,63 @@ export function RepositoriesPage() {
           <h1 className="repos-title">Connected Repositories</h1>
           <p className="repos-subtitle">Manage and monitor your connected repositories</p>
         </div>
-        {isAdmin && (
-          <button className="repos-connect-btn" onClick={() => setShowAddForm(!showAddForm)}>
-            + Connect Repository
-          </button>
-        )}
+        <div className="repos-header-actions">
+          {isAdminOrDev && (
+            <>
+              <button className="repos-connect-btn" onClick={() => { setShowConnectForm(!showConnectForm); setShowAddForm(false); setShowCustomScan(false) }}>
+                <LinkIcon /> Connect GitHub
+              </button>
+              <button className="repos-connect-btn repos-add-btn-alt" onClick={() => { setShowAddForm(!showAddForm); setShowConnectForm(false); setShowCustomScan(false) }}>
+                + Add Repository
+              </button>
+              <button className="repos-connect-btn repos-scan-btn-alt" onClick={() => { setShowCustomScan(!showCustomScan); setShowAddForm(false); setShowConnectForm(false) }}>
+                <ScanIcon /> Custom Scan
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
       {error && <div className="error-banner">{error}</div>}
 
+      {/* GitHub Connect Form */}
+      {showConnectForm && (
+        <div className="repos-add-form-wrap">
+          <form onSubmit={handleGitHubConnect} className="repos-add-form">
+            <h4 style={{ margin: '0 0 12px', color: 'var(--text-primary)' }}>Connect GitHub Account</h4>
+            <p style={{ margin: '0 0 16px', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+              Enter your GitHub Personal Access Token to discover and register all your repositories automatically.
+            </p>
+            <label>
+              <span>GitHub Token (PAT)</span>
+              <input
+                type="password"
+                placeholder="ghp_xxxxxxxxxxxx"
+                value={githubPat}
+                onChange={e => setGithubPat(e.target.value)}
+                disabled={connecting}
+                autoComplete="off"
+              />
+            </label>
+            <div className="repos-add-actions">
+              <button type="submit" className="repos-add-btn" disabled={connecting || !githubPat.trim()}>
+                {connecting ? 'Connecting...' : 'Connect'}
+              </button>
+              <button type="button" className="repos-cancel-btn" onClick={() => setShowConnectForm(false)}>Cancel</button>
+            </div>
+            {connectResult && (
+              <div className="connect-result">
+                <p style={{ color: '#48bb78', margin: '12px 0 4px' }}>
+                  Connected! Discovered {connectResult.total_discovered} repos,
+                  registered {connectResult.registered} new.
+                </p>
+              </div>
+            )}
+          </form>
+        </div>
+      )}
+
+      {/* Add Repo Form */}
       {showAddForm && (
         <div className="repos-add-form-wrap">
           <form onSubmit={handleAddRepo} className="repos-add-form">
@@ -266,10 +524,72 @@ export function RepositoriesPage() {
             </label>
             <div className="repos-add-actions">
               <button type="submit" className="repos-add-btn" disabled={adding || !newRepoUrl.trim()}>
-                {adding ? 'Connecting...' : 'Connect'}
+                {adding ? 'Adding...' : 'Add'}
               </button>
               <button type="button" className="repos-cancel-btn" onClick={() => setShowAddForm(false)}>Cancel</button>
             </div>
+          </form>
+        </div>
+      )}
+
+      {/* Custom Scan Form + Progress */}
+      {showCustomScan && (
+        <div className="repos-add-form-wrap">
+          <form onSubmit={handleCustomScan} className="repos-add-form">
+            <h4 style={{ margin: '0 0 12px', color: 'var(--text-primary)' }}>Custom Scan</h4>
+            <p style={{ margin: '0 0 16px', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+              Run a one-off security scan on any GitHub repository. Results will appear below.
+            </p>
+            <label>
+              <span>Repository URL</span>
+              <input
+                type="text"
+                placeholder="https://github.com/owner/repo"
+                value={customScanUrl}
+                onChange={e => setCustomScanUrl(e.target.value)}
+                disabled={scanning}
+              />
+            </label>
+            <label>
+              <span>Branch <small style={{ opacity: 0.5 }}>(optional)</small></span>
+              <input
+                type="text"
+                placeholder="main"
+                value={customScanBranch}
+                onChange={e => setCustomScanBranch(e.target.value)}
+                disabled={scanning}
+              />
+            </label>
+            <label>
+              <span>GitHub Token <small style={{ opacity: 0.5 }}>(private repos)</small></span>
+              <input
+                type="password"
+                placeholder="ghp_xxxxxxxxxxxx"
+                value={customScanToken}
+                onChange={e => setCustomScanToken(e.target.value)}
+                disabled={scanning}
+                autoComplete="off"
+              />
+            </label>
+            <div className="repos-add-actions">
+              <button type="submit" className="repos-add-btn" disabled={scanning || !customScanUrl.trim()}>
+                {scanning ? 'Scanning...' : 'Start Scan'}
+              </button>
+              <button type="button" className="repos-cancel-btn" onClick={() => setShowCustomScan(false)} disabled={scanning}>Cancel</button>
+            </div>
+
+            {/* Progress Bar */}
+            {scanning && (
+              <div className="scan-progress-wrap">
+                <div className="scan-progress-bar">
+                  <div className="scan-progress-fill" style={{ width: `${scanProgress}%` }} />
+                </div>
+                <div className="scan-progress-info">
+                  <span className="scan-progress-phase">{scanPhase}</span>
+                  <span className="scan-progress-pct">{Math.round(scanProgress)}%</span>
+                </div>
+              </div>
+            )}
           </form>
         </div>
       )}
@@ -280,7 +600,7 @@ export function RepositoriesPage() {
         <div className="repos-empty">
           <span className="repos-empty-icon"><PackageIcon /></span>
           <h3>No repositories connected</h3>
-          <p>Connect your first repository to start scanning for vulnerabilities</p>
+          <p>Connect your GitHub account or add a repository to start scanning</p>
         </div>
       ) : (
         <div className="repos-grid">

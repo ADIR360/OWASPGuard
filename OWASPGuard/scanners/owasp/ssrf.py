@@ -15,8 +15,31 @@ class SSRFScanner:
     - Missing URL validation
     """
     
+    # Files that should NEVER be scanned for SSRF — they contain URLs
+    # as data (registry endpoints, CDN links) not as server-side requests.
+    _EXCLUDED_FILES = {
+        'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml',
+        'composer.lock', 'Gemfile.lock', 'Pipfile.lock', 'poetry.lock',
+        'go.sum', 'cargo.lock', 'pubspec.lock',
+        'package.json',  # resolved/repository URLs are not SSRF
+        '.npmrc', '.yarnrc', '.yarnrc.yml',
+    }
+
+    # Line-level patterns that indicate lockfile/manifest metadata, not code
+    _SAFE_LINE_PATTERNS = [
+        '"resolved"', '"integrity"', '"registry"',
+        '"repository"', '"homepage"', '"bugs"',
+        '"url":', '# registry',  # npm/yarn config comments
+    ]
+
     def scan_file(self, file_path: Path) -> List[Dict]:
         """Scan for SSRF vulnerabilities"""
+        # Skip lockfiles, manifests, and generated dependency files
+        if file_path.name in self._EXCLUDED_FILES:
+            return []
+        if file_path.suffix == '.lock':
+            return []
+
         findings = []
         
         try:
@@ -66,23 +89,54 @@ class SSRFScanner:
         return findings
     
     def _check_internal_network_access(self, content: str, file_path: Path) -> List[Dict]:
-        """Check for internal network access"""
+        """Check for internal network access — only flag actual HTTP client calls
+        that target internal IPs, NOT just any line mentioning localhost/http."""
         findings = []
         
-        # Pattern: Accessing internal IPs
+        # Only flag lines that use an HTTP CLIENT to access internal IPs
+        # The old check matched 'http' as a substring (matching https:// URLs)
+        http_client_patterns = [
+            'requests.get', 'requests.post', 'requests.put', 'requests.delete',
+            'requests.head', 'requests.patch', 'requests.request',
+            'urllib.urlopen', 'urllib.request', 'urlopen(',
+            'http.client.HTTP', 'httplib.HTTP',
+            'fetch(', 'axios.get', 'axios.post', 'axios(',
+            'httpx.get', 'httpx.post', 'httpx.AsyncClient',
+            'aiohttp.ClientSession',
+        ]
+        
+        # Internal IP patterns
         internal_patterns = [
-            r'127\.0\.0\.1',
-            r'localhost',
-            r'192\.168\.',
-            r'10\.',
-            r'172\.(1[6-9]|2[0-9]|3[0-1])\.',
+            re.compile(r'127\.0\.0\.1'),
+            re.compile(r'localhost'),
+            re.compile(r'192\.168\.'),
+            re.compile(r'\b10\.(?:\d{1,3}\.){2}\d{1,3}\b'),
+            re.compile(r'172\.(1[6-9]|2[0-9]|3[0-1])\.'),
         ]
         
         lines = content.split('\n')
         
         for i, line in enumerate(lines):
+            # Skip comments
+            stripped = line.strip()
+            if stripped.startswith('#') or stripped.startswith('//') or stripped.startswith('/*'):
+                continue
+
+            # Skip lines that are clearly lockfile/manifest metadata
+            if any(sp in line for sp in self._SAFE_LINE_PATTERNS):
+                continue
+
+            # Skip import/require statements
+            if stripped.startswith('import ') or stripped.startswith('from ') or 'require(' in stripped:
+                continue
+
+            # Must contain an actual HTTP client call
+            has_http_client = any(client in line for client in http_client_patterns)
+            if not has_http_client:
+                continue
+
             for pattern in internal_patterns:
-                if re.search(pattern, line) and any(req in line for req in ['requests', 'urllib', 'http']):
+                if pattern.search(line):
                     findings.append({
                         'rule_id': f'A10-INTERNAL-{i}-{hash(line) % 10000}',
                         'type': 'internal_network_access',
@@ -97,6 +151,7 @@ class SSRFScanner:
                         'recommendation': 'Block access to internal/private IP addresses',
                         'scan_type': 'SAST'
                     })
+                    break  # one finding per line
         
         return findings
     

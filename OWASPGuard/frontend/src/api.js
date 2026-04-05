@@ -9,7 +9,7 @@ function getApiBase() {
   return `${window.location.origin}/api`
 }
 
-const runScan = async (apiBase, options) => {
+const runScan = async (apiBase, options, authToken) => {
   const base = apiBase || getApiBase()
   const { mode, projectPath, repoUrl, branch, githubToken, scanAllBranches, languages, maxWorkers, useOnlineCve } = options
 
@@ -33,9 +33,14 @@ const runScan = async (apiBase, options) => {
     throw new Error(mode === 'github' ? 'Enter a GitHub repository URL' : 'Enter a project path')
   }
 
+  const headers = { 'Content-Type': 'application/json' }
+  // Pass auth token if available
+  const token = authToken || localStorage.getItem('owaspguard_token')
+  if (token) headers['Authorization'] = `Bearer ${token}`
+
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify(payload),
   })
 

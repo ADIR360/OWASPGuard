@@ -109,7 +109,19 @@ class EntropyScanner:
         if not has_secret_keyword and entropy < 5.5:
             return None  # Drop very marginal hits with no keyword context
 
-        severity = 'HIGH' if has_secret_keyword else 'MEDIUM'
+        # CRITICAL for actual credentials (api keys, tokens, passwords, secrets)
+        # HIGH for generic secret keywords
+        # MEDIUM for entropy-only matches
+        if has_secret_keyword:
+            critical_keywords = {'api', 'key', 'token', 'password', 'passwd', 'pwd',
+                                 'secret', 'access_key', 'private_key', 'auth',
+                                 'credential', 'signing_key', 'encryption_key'}
+            var_lower = var_name.lower()
+            is_critical = any(kw in var_lower for kw in critical_keywords)
+            severity = 'CRITICAL' if is_critical else 'HIGH'
+        else:
+            severity = 'MEDIUM'
+
         confidence = min(0.95, entropy / 8.0)
         if has_secret_keyword:
             confidence = min(0.99, confidence + 0.2)
@@ -136,13 +148,45 @@ class EntropyScanner:
             'secret_type': secret_type,
         }
     
+    # Files that should NEVER be scanned for secrets
+    _SKIP_FILENAMES = frozenset({
+        'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml',
+        'composer.lock', 'Gemfile.lock', 'Pipfile.lock', 'poetry.lock',
+        'go.sum', 'cargo.lock', 'pubspec.lock',
+        '.env.example', '.env.sample',
+    })
+
     def scan_file(self, file_path: Path) -> List[Dict]:
         """Scan file for high-entropy secrets"""
         findings = []
+
+        # Skip lock files, config examples, test files
+        name = file_path.name.lower()
+        if name in self._SKIP_FILENAMES:
+            return []
+        if name.endswith('.lock') or name.endswith('.map') or name.endswith('.min.js'):
+            return []
+
+        # Skip test/example directories
+        path_str = str(file_path).lower()
+        if any(d in path_str for d in ['/test/', '/tests/', '/examples/', '/__tests__/', '/node_modules/', '/docs/']):
+            return []
+
+        # Skip files where "integrity" hashes are common (package manifests)
+        if name in ('package.json',):
+            return []
         
         try:
             with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
                 for line_num, line in enumerate(f, 1):
+                    # Skip comments
+                    stripped = line.strip()
+                    if stripped.startswith('#') or stripped.startswith('//') or stripped.startswith('/*'):
+                        continue
+                    # Skip import/require statements
+                    if stripped.startswith('import ') or stripped.startswith('from ') or 'require(' in stripped:
+                        continue
+
                     # Look for assignment patterns
                     matches = re.finditer(
                         r'(\w+)\s*[=:]\s*["\']([^"\']{16,})["\']',
@@ -154,6 +198,10 @@ class EntropyScanner:
                         
                         # Skip if it's clearly not a secret
                         if value.lower() in ['none', 'null', 'false', 'true', 'placeholder', 'example']:
+                            continue
+
+                        # Skip integrity hashes (SRI, npm)
+                        if var_name.lower() == 'integrity' or value.startswith('sha256-') or value.startswith('sha512-'):
                             continue
                         
                         result = self.scan_string(value, var_name)

@@ -42,7 +42,7 @@ from reporting.pdf_report import PDFReportGenerator  # noqa: E402
 from OWASPGuard.api.db import (  # noqa: E402
     init_db, get_db, User, UserRole,
     Repository, Scan, Finding, VulnerabilityEvent,
-    VulnStatus, EventType, scan_findings,
+    VulnStatus, EventType, IgnoreCategory, scan_findings, user_repo_access,
 )
 from OWASPGuard.api.auth import (  # noqa: E402
     SignupRequest, LoginRequest, TokenResponse,
@@ -83,14 +83,26 @@ def _make_json_safe(obj: Any) -> Any:
 
 def _normalize_github_url(url: str) -> str:
     url = url.strip()
+
+    # --- De-duplicate nested github.com/ prefixes --------------------------------
+    # Handles malformed URLs like https://github.com/https://github.com/owner/repo
+    # that arise when repo.url was built from a repo.name that already contained
+    # the full URL (e.g. f"https://github.com/{name}.git" where name = full URL).
     if url.startswith("https://github.com/"):
         path = url[len("https://github.com/"):].strip("/")
+        # If the path itself still contains "github.com/", peel it off
+        while "github.com/" in path:
+            idx = path.find("github.com/")
+            path = path[idx + len("github.com/"):].strip("/")
         parts = path.split("/")
         if len(parts) >= 2:
             owner, repo = parts[0], parts[1]
             repo = repo[:-4] if repo.endswith(".git") else repo
-            return f"https://github.com/{owner}/{repo}.git"
-        return url
+            # Sanity: owner/repo must not look like a protocol token
+            if owner and repo and ":" not in owner:
+                return f"https://github.com/{owner}/{repo}.git"
+        return url  # Can't normalize — return as-is
+
     if url.startswith("github.com/"):
         path = url[len("github.com/"):].strip("/")
         parts = path.split("/")
@@ -99,12 +111,14 @@ def _normalize_github_url(url: str) -> str:
             repo = repo[:-4] if repo.endswith(".git") else repo
             return f"https://github.com/{owner}/{repo}.git"
         return f"https://{url.rstrip('/')}"
+
     if url.startswith("git@github.com:"):
         user_repo = url.replace("git@github.com:", "").strip("/")
         if user_repo.endswith(".git"):
             user_repo = user_repo[:-4]
         owner, repo = user_repo.split("/", 1)
         return f"https://github.com/{owner}/{repo}.git"
+
     return url
 
 
@@ -143,14 +157,19 @@ class PdfReportRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# FP filter helper: exclude findings with ai_verdict=FALSE_POSITIVE & confidence>79%
+# FP filter: exclude (1) AI-confirmed FPs >60% conf, (2) unverified low-ML findings
 # ---------------------------------------------------------------------------
-_FP_FILTER_THRESHOLD = 0.79
+_FP_FILTER_THRESHOLD = 0.60
+_ML_MIN_CONFIDENCE = 0.40  # unverified findings below this are likely FPs
 
 def _fp_base_query(db: Session):
-    """Base query for findings EXCLUDING high-confidence false positives."""
-    from sqlalchemy import or_, and_
+    """Base query for findings EXCLUDING false positives, low-quality unverified, FIXED, and IGNORED."""
+    from sqlalchemy import or_, and_, not_
     return db.query(Finding).filter(
+        # Exclude FIXED and IGNORED findings entirely — only OPEN findings are relevant
+        Finding.status == VulnStatus.OPEN,
+    ).filter(
+        # Exclude AI-confirmed false positives above threshold
         or_(
             Finding.ai_verdict != "FALSE_POSITIVE",
             Finding.ai_verdict.is_(None),
@@ -162,7 +181,86 @@ def _fp_base_query(db: Session):
                 )
             )
         )
+    ).filter(
+        # Also exclude unverified findings with low ML confidence
+        or_(
+            Finding.ai_verdict.isnot(None),   # has AI verdict → keep (unless filtered above)
+            Finding.ml_confidence.is_(None),   # no ML score (SCA/IaC) → keep
+            Finding.ml_confidence >= _ML_MIN_CONFIDENCE,  # decent ML confidence → keep
+        )
     )
+
+
+# ---------------------------------------------------------------------------
+# Retroactive classification: classify unverified findings on startup
+# ---------------------------------------------------------------------------
+_retro_classify_done = False
+
+def _retroactive_classify():
+    """Classify all unverified findings in the DB using heuristic rules.
+    
+    Runs ONCE on server startup to ensure every finding has a verdict.
+    """
+    global _retro_classify_done
+    if _retro_classify_done:
+        return
+    _retro_classify_done = True
+    
+    try:
+        from core.ollama_verifier import _heuristic_classify
+    except ImportError:
+        print("[!] Heuristic classifier not available")
+        return
+    
+    from OWASPGuard.api.db import SessionLocal
+    
+    db = SessionLocal()
+    try:
+        from sqlalchemy import or_
+        unverified = db.query(Finding).filter(
+            or_(Finding.ai_verdict.is_(None), Finding.verification_status.is_(None))
+        ).all()
+        if not unverified:
+            print("[*] All findings already have AI verdicts")
+            return
+        
+        print(f"[*] Retroactively classifying {len(unverified)} unverified findings...")
+        tp = fp = unc = 0
+        for f in unverified:
+            finding_dict = {
+                "line_content": f.code_snippet or "",
+                "code_snippet": f.code_snippet or "",
+                "file_path": f.file_path or "",
+                "type": f.vuln_type or "",
+                "vuln_type": f.vuln_type or "",
+                "description": f.description or "",
+                "severity": f.severity or "MEDIUM",
+                "ml_confidence": f.ml_confidence,
+                "scan_type": f.scan_type or "",
+                "rule_id": f.rule_id or "",
+                "package": f.package or "",
+                "cve_id": getattr(f, 'cve_id', '') or "",
+                "version": f.version or "",
+            }
+            result = _heuristic_classify(finding_dict)
+            f.ai_verdict = result["verdict"]
+            f.ai_confidence = result["confidence"]
+            f.ai_reasoning = result["reasoning"]
+            f.verification_status = "HEURISTIC"
+            if result["verdict"] == "TRUE_POSITIVE":
+                tp += 1
+            elif result["verdict"] == "FALSE_POSITIVE":
+                fp += 1
+            else:
+                unc += 1
+        
+        db.commit()
+        print(f"[+] Retroactive classification complete — TP: {tp} | FP: {fp} | UNCERTAIN: {unc}")
+    except Exception as exc:
+        db.rollback()
+        print(f"[!] Retroactive classification error: {exc}")
+    finally:
+        db.close()
 
 
 # ---------------------------------------------------------------------------
@@ -180,7 +278,13 @@ def _auto_scan_worker():
     while not _auto_scan_stop.is_set():
         try:
             db = next(get_db())
-            repos = db.query(Repository).all()
+            repos = (
+                db.query(Repository)
+                .order_by(
+                    Repository.last_scan.asc().nullsfirst()  # never-scanned first (FIFO)
+                )
+                .all()
+            )
             if not repos:
                 log.info("[AutoScan] No repos to scan, sleeping...")
                 _auto_scan_stop.wait(_AUTO_SCAN_INTERVAL)
@@ -196,7 +300,22 @@ def _auto_scan_worker():
                 if not repo_url or "github.com" not in repo_url:
                     continue
 
-                log.info("[AutoScan] Scanning repo: %s", repo.name)
+                clone_url = _normalize_github_url(repo_url)
+
+                # Validate the normalized URL looks like a real owner/repo path.
+                # A malformed URL (e.g. https://github.com/https:/.git) has a
+                # colon in the owner segment — skip it.
+                try:
+                    _path_part = clone_url.replace("https://github.com/", "").rstrip(".git").strip("/")
+                    _owner, _repo_name = _path_part.split("/", 1)
+                    if ":" in _owner or not _owner or not _repo_name:
+                        log.warning("[AutoScan] Skipping malformed clone URL for repo '%s': %s", repo.name, clone_url)
+                        continue
+                except (ValueError, AttributeError):
+                    log.warning("[AutoScan] Skipping unparseable clone URL for repo '%s': %s", repo.name, clone_url)
+                    continue
+
+                log.info("[AutoScan] Scanning repo: %s → %s", repo.name, clone_url)
 
                 # Clone and scan all branches
                 temp_dir = tempfile.mkdtemp(prefix="owaspguard_autoscan_")
@@ -205,7 +324,6 @@ def _auto_scan_worker():
                         log.warning("[AutoScan] GitPython not available, skipping")
                         continue
 
-                    clone_url = _normalize_github_url(repo_url)
                     # Use per-repo GitHub token if available
                     repo_token = repo.github_token or None
                     auth_url = _inject_token_into_url(clone_url, repo_token) if repo_token else clone_url
@@ -385,16 +503,23 @@ def admin_list_users(
     db: Session = Depends(get_db),
 ):
     users = db.query(User).order_by(User.created_at.desc()).all()
-    return [
-        {
+    result = []
+    for u in users:
+        # Get assigned repos for each user
+        assigned = db.execute(
+            user_repo_access.select().where(user_repo_access.c.user_id == u.id)
+        ).fetchall()
+        assigned_ids = [r.repo_id for r in assigned]
+        result.append({
             "id": u.id,
             "username": u.username,
             "email": u.email,
             "role": u.role.value if u.role else "VIEWER",
             "created_at": u.created_at.isoformat() if u.created_at else None,
-        }
-        for u in users
-    ]
+            "assigned_repo_ids": assigned_ids,
+            "assigned_repo_count": len(assigned_ids),
+        })
+    return result
 
 @app.put("/api/admin/users/{user_id}/role")
 def admin_change_role(
@@ -431,6 +556,71 @@ def admin_delete_user(
     db.commit()
     return {"ok": True, "deleted_user_id": user_id}
 
+
+# ── Project Assignment Endpoints ──────────────────────────────────────────
+
+@app.get("/api/admin/users/{user_id}/repos")
+def admin_get_user_repos(
+    user_id: int,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Get repos assigned to a specific user."""
+    target = db.query(User).filter(User.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    assigned = db.execute(
+        user_repo_access.select().where(user_repo_access.c.user_id == user_id)
+    ).fetchall()
+    repo_ids = [r.repo_id for r in assigned]
+    repos = db.query(Repository).filter(Repository.id.in_(repo_ids)).all() if repo_ids else []
+    return {
+        "user_id": user_id,
+        "repos": [{"id": r.id, "name": r.name} for r in repos],
+    }
+
+
+class AssignReposRequest(BaseModel):
+    repo_ids: List[int]
+
+
+@app.put("/api/admin/users/{user_id}/repos")
+def admin_assign_repos(
+    user_id: int,
+    body: AssignReposRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Assign repos to a user. Replaces existing assignments."""
+    target = db.query(User).filter(User.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    # Clear existing assignments
+    db.execute(user_repo_access.delete().where(user_repo_access.c.user_id == user_id))
+
+    # Insert new assignments
+    for rid in body.repo_ids:
+        repo = db.query(Repository).filter(Repository.id == rid).first()
+        if repo:
+            db.execute(user_repo_access.insert().values(user_id=user_id, repo_id=rid))
+    db.commit()
+    return {"ok": True, "user_id": user_id, "assigned_repo_ids": body.repo_ids}
+
+
+# ── Helper: repos accessible to a user ────────────────────────────────────
+
+def _user_accessible_repo_ids(user: User, db: Session) -> list:
+    """Return list of repo IDs the user can access.
+    ADMIN = all repos. DEVELOPER/VIEWER = only assigned repos."""
+    if user.role == UserRole.ADMIN:
+        return [r.id for r in db.query(Repository.id).all()]
+    assigned = db.execute(
+        user_repo_access.select().where(user_repo_access.c.user_id == user.id)
+    ).fetchall()
+    return [r.repo_id for r in assigned]
+
+
 # ============================= SCANS LIST ==================================
 
 @app.get("/api/scans")
@@ -439,13 +629,15 @@ def list_scans(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Return all scans ordered by most recent first, with real severity data."""
-    scans = (
-        db.query(Scan)
-        .order_by(Scan.started_at.desc())
-        .limit(limit)
-        .all()
-    )
+    """Return scans filtered by user access, with real severity data."""
+    accessible_ids = _user_accessible_repo_ids(current_user, db)
+
+    q = db.query(Scan).order_by(Scan.started_at.desc())
+    # Non-admin users only see scans for their assigned repos
+    if current_user.role != UserRole.ADMIN:
+        q = q.filter(Scan.repo_id.in_(accessible_ids))
+    scans = q.limit(limit).all()
+
     result = []
     for s in scans:
         repo = db.query(Repository).filter(Repository.id == s.repo_id).first()
@@ -456,22 +648,25 @@ def list_scans(
         ).fetchall()
         fids = [r.finding_id for r in scan_finding_ids]
 
-        severity_breakdown = {}
+        severity_breakdown = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
+        total_real = 0
         if fids:
             for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]:
-                severity_breakdown[sev] = _fp_base_query(db).filter(
+                cnt = _fp_base_query(db).filter(
                     Finding.id.in_(fids),
                     Finding.severity == sev,
                 ).count()
+                severity_breakdown[sev] = cnt
+                total_real += cnt
 
         result.append({
             "id": s.id,
-            "repo": repo.name if repo else s.scan_path,
+            "repo": repo.name if repo else (s.scan_path or "Unknown"),
             "source": s.scan_source,
             "status": s.status,
             "started_at": s.started_at.isoformat() if s.started_at else None,
             "finished_at": s.finished_at.isoformat() if s.finished_at else None,
-            "total_vulnerabilities": s.total_vulns,
+            "total_vulnerabilities": total_real,
             "severity": severity_breakdown,
             "meta": s.scan_meta,
         })
@@ -485,12 +680,19 @@ def list_repos(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Return all repositories."""
-    repos = db.query(Repository).order_by(Repository.id.desc()).all()
+    """Return repositories filtered by user access, with accurate counts."""
+    accessible_ids = _user_accessible_repo_ids(current_user, db)
+
+    q = db.query(Repository).order_by(Repository.id.desc())
+    if current_user.role != UserRole.ADMIN:
+        q = q.filter(Repository.id.in_(accessible_ids))
+    repos = q.all()
+
     result = []
     for r in repos:
         scan_count = db.query(Scan).filter(Scan.repo_id == r.id).count()
-        finding_count = db.query(Finding).filter(Finding.repo_id == r.id).count()
+        # Only count OPEN findings, filtered by false-positive exclusion
+        finding_count = _fp_base_query(db).filter(Finding.repo_id == r.id).count()
         result.append({
             "id": r.id,
             "name": r.name,
@@ -511,21 +713,99 @@ def add_repo(
     current_user: User = Depends(require_developer_or_admin),
 ):
     """Register a new repository."""
-    name = body.get("name", "").strip()
-    if not name:
+    raw_name = body.get("name", "").strip()
+    if not raw_name:
         raise HTTPException(status_code=400, detail="Repository name required")
+
+    # Accept full GitHub URLs as input — extract clean owner/repo name
+    if "github.com" in raw_name:
+        clean_url = _normalize_github_url(raw_name)
+        # Extract owner/repo from the normalised URL
+        path = clean_url.replace("https://github.com/", "").rstrip("/")
+        if path.endswith(".git"):
+            path = path[:-4]
+        name = path  # e.g. "ADIR360/my-repo"
+    else:
+        name = raw_name
+
+    if not name:
+        raise HTTPException(status_code=400, detail="Could not parse a valid repo name from the input")
+
     existing = db.query(Repository).filter(Repository.name == name).first()
     if existing:
         raise HTTPException(status_code=409, detail="Repository already registered")
+
+    # Always compute the canonical url from the clean name
+    clean_url = _normalize_github_url(f"https://github.com/{name}")
     repo = Repository(
         name=name,
-        url=f"https://github.com/{name}.git" if "/" in name else name,
+        url=clean_url,
         platform=body.get("platform", "github"),
     )
     db.add(repo)
     db.commit()
     db.refresh(repo)
     return {"id": repo.id, "name": repo.name, "url": repo.url, "platform": repo.platform}
+
+
+# ============================= REPO URL REPAIR =============================
+
+@app.post("/api/admin/repos/fix-urls")
+def fix_repo_urls(
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """One-shot admin endpoint: repair malformed repo name/url rows in the DB.
+
+    Fixes repos whose name is a full URL (https://github.com/owner/repo) so
+    that: name → owner/repo, url → https://github.com/owner/repo.git
+    """
+    repos = db.query(Repository).all()
+    fixed = []
+    skipped = []
+    for r in repos:
+        needs_fix = False
+        new_name = r.name
+        new_url = r.url
+
+        # Fix name: if it contains github.com, extract owner/repo
+        if r.name and "github.com" in r.name:
+            norm = _normalize_github_url(r.name)
+            path = norm.replace("https://github.com/", "").rstrip("/")
+            if path.endswith(".git"):
+                path = path[:-4]
+            if path and "/" in path and ":" not in path:
+                new_name = path
+                needs_fix = True
+
+        # Fix url: recompute canonical url from clean name
+        candidate_url = _normalize_github_url(f"https://github.com/{new_name}")
+        try:
+            _p = candidate_url.replace("https://github.com/", "").rstrip(".git").strip("/")
+            _o, _rn = _p.split("/", 1)
+            if ":" not in _o and _o and _rn:
+                if candidate_url != r.url:
+                    new_url = candidate_url
+                    needs_fix = True
+        except ValueError:
+            pass
+
+        if needs_fix:
+            log.info("[FixURLs] Repo #%d: name '%s' → '%s' | url '%s' → '%s'",
+                     r.id, r.name, new_name, r.url, new_url)
+            r.name = new_name
+            r.url = new_url
+            fixed.append({"id": r.id, "old_name": r.name, "new_name": new_name,
+                           "old_url": r.url, "new_url": new_url})
+        else:
+            skipped.append(r.id)
+
+    db.commit()
+    return {
+        "fixed": len(fixed),
+        "skipped": len(skipped),
+        "details": fixed,
+    }
 
 
 # ============================= GITHUB INTEGRATION ===========================
@@ -745,11 +1025,12 @@ def run_exploit_analysis(
         # Step 2: Verify through AI SAST
         analysis = run_exploit_verification(finding_dict, analysis)
 
-        # Step 3: Persist results
+        # Step 3: Persist results — exploit_confirmed ONLY if the full
+        # pipeline (exploit analysis + SAST verification + reconciliation)
+        # concluded TRUE_POSITIVE. Never bypass SAST verification.
         finding.exploit_analysis = _make_json_safe(analysis)
-        finding.exploit_confirmed = analysis.get("final_verdict") == "TRUE_POSITIVE" or (
-            analysis.get("exploitable") is True and analysis.get("confidence", 0) >= 0.7
-        )
+        final = analysis.get("final_verdict", "UNCERTAIN")
+        finding.exploit_confirmed = final == "TRUE_POSITIVE"
         db.commit()
 
         return {
@@ -783,6 +1064,73 @@ def get_exploit_analysis(
 
 # ============================= DASHBOARD FINDINGS ===========================
 
+def _deduplicate_findings(findings: list):
+    """Group findings using a multi-tier deduplication key.
+
+    SCA findings (package.json, requirements.txt, CVE/GHSA IDs, package field)
+    are grouped by their advisory identity: (file_path, cve_id, package, version).
+    Each unique advisory per manifest appears exactly once.
+
+    SAST/other findings are grouped by: (normalized_vuln_type, file_path, line_number).
+    Same type + same line → one group. Same type + different lines → distinct rows.
+    """
+    _SEV_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+
+    def _dedup_key(f) -> tuple:
+        fp = (f.file_path or "").lower()
+        norm_vt = _normalize_vuln_type_global((f.vuln_type or "").lower().strip())
+        is_sca = (
+            (f.scan_type or "").upper() == "SCA"
+            or (f.rule_id or "").upper().startswith("SCA-")
+            or bool(f.cve_id)
+            or bool(f.package)
+            or "package.json" in fp
+            or "requirements.txt" in fp
+            or "pipfile" in fp
+            or "go.sum" in fp
+            or "pom.xml" in fp
+            or "yarn.lock" in fp
+        )
+        if is_sca:
+            cve = (f.cve_id or "").strip().upper()
+            pkg = (f.package or "").strip().lower()
+            ver = (f.version or "").strip()
+            rule = (f.rule_id or "").strip().upper()
+            # Advisory identity: prefer CVE/GHSA id, then rule_id, then pkg+ver
+            advisory = cve or rule or f"{pkg}@{ver}" or norm_vt
+            return ("SCA", fp, advisory)
+        else:
+            return ("SAST", norm_vt, fp, f.line_number or 0)
+
+    groups: dict = {}
+    for f in findings:
+        key = _dedup_key(f)
+        groups.setdefault(key, []).append(f)
+
+    unique_findings = []
+    for members in groups.values():
+        members.sort(
+            key=lambda x: (
+                _SEV_ORDER.get((x.severity or "").upper(), 99),
+                -(x.last_seen.timestamp() if x.last_seen else 0),
+            )
+        )
+        rep = members[0]
+        dup_ids = [m.id for m in members[1:]]
+        row = _finding_to_dict(rep)
+        row["duplicate_count"] = len(dup_ids)   # 0 → unique, >0 → has siblings
+        row["duplicate_ids"] = dup_ids
+        unique_findings.append(row)
+
+    unique_findings.sort(
+        key=lambda r: (
+            _SEV_ORDER.get((r.get("severity") or "").upper(), 99),
+            r.get("last_seen") or "",
+        )
+    )
+    return unique_findings
+
+
 @app.get("/api/dashboard/findings")
 def dashboard_findings(
     limit: int = Query(500, ge=1, le=2000),
@@ -794,31 +1142,26 @@ def dashboard_findings(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Return all findings across all scans for the dashboard initial load."""
     q = _fp_base_query(db)
-    if severity:
-        q = q.filter(Finding.severity == severity.upper())
-    if status:
-        q = q.filter(Finding.status == status.upper())
-    if scan_type:
-        q = q.filter(Finding.scan_type == scan_type.upper())
-    if repo_id:
-        q = q.filter(Finding.repo_id == repo_id)
-    total = q.count()
-    findings = q.order_by(Finding.last_seen.desc()).offset(offset).limit(limit).all()
+    if severity: q = q.filter(Finding.severity == severity.upper())
+    if status: q = q.filter(Finding.status == status.upper())
+    if scan_type: q = q.filter(Finding.scan_type == scan_type.upper())
+    if repo_id: q = q.filter(Finding.repo_id == repo_id)
 
-    # Severity summary
+    all_findings = q.order_by(Finding.last_seen.desc()).all()
+    unique_findings = _deduplicate_findings(all_findings)
+
     sev_counts = {}
     base_q = _fp_base_query(db)
-    if repo_id:
-        base_q = base_q.filter(Finding.repo_id == repo_id)
+    if repo_id: base_q = base_q.filter(Finding.repo_id == repo_id)
     for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]:
         sev_counts[sev] = base_q.filter(Finding.severity == sev).count()
 
     return {
-        "total": total,
+        "total": len(unique_findings),
+        "total_raw": len(all_findings),
         "severity_summary": sev_counts,
-        "findings": [_finding_to_dict(f) for f in findings],
+        "findings": unique_findings[offset: offset + limit],
     }
 
 
@@ -831,7 +1174,7 @@ def repo_findings(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Return all findings for a specific repository with severity summary."""
+    """Return deduplicated findings for a specific repository with severity summary."""
     repo = db.query(Repository).filter(Repository.id == repo_id).first()
     if not repo:
         raise HTTPException(status_code=404, detail="Repository not found")
@@ -839,8 +1182,8 @@ def repo_findings(
     q = _fp_base_query(db).filter(Finding.repo_id == repo_id)
     if severity:
         q = q.filter(Finding.severity == severity.upper())
-    total = q.count()
-    findings = q.order_by(Finding.last_seen.desc()).offset(offset).limit(limit).all()
+    all_findings = q.order_by(Finding.last_seen.desc()).all()
+    unique_findings = _deduplicate_findings(all_findings)
 
     # Severity summary
     sev_base = _fp_base_query(db).filter(Finding.repo_id == repo_id)
@@ -852,9 +1195,10 @@ def repo_findings(
         "repo_id": repo_id,
         "repo_name": repo.name,
         "last_scan": repo.last_scan.isoformat() if repo.last_scan else None,
-        "total": total,
+        "total": len(unique_findings),
+        "total_raw": len(all_findings),
         "severity_summary": sev_counts,
-        "findings": [_finding_to_dict(f) for f in findings],
+        "findings": unique_findings[offset: offset + limit],
     }
 
 
@@ -901,7 +1245,57 @@ def _persist_scan_findings(
     db.add(scan)
     db.flush()
 
-    # Get existing OPEN findings for this repo
+    # ── Normalize file paths: strip temp directory prefix ──
+    # Auto-scans clone to /tmp/owaspguard_autoscan_xyz/ — we need to strip that
+    # to make dedup keys stable across scans.
+    temp_prefixes = []
+    if source == "github" and findings_list:
+        # Find common temp prefix from all file paths
+        all_paths = [f.get("file_path", "") for f in findings_list if f.get("file_path")]
+        if all_paths:
+            # Look for /tmp/ or /var/folders/ prefixes
+            for p in all_paths[:5]:  # sample first 5
+                for marker in ['/owaspguard_autoscan_', '/owaspguard_webhook_', '/owaspguard_scan_']:
+                    idx = p.find(marker)
+                    if idx >= 0:
+                        # Find the end of the temp dir name (next /)
+                        end = p.find('/', idx + len(marker))
+                        if end >= 0:
+                            temp_prefixes.append(p[:end])
+                            break
+            # Deduplicate
+            temp_prefixes = list(set(temp_prefixes))
+
+    def _normalize_path(fp):
+        """Strip temp directory prefix to get stable relative path."""
+        if not fp:
+            return fp
+        for prefix in temp_prefixes:
+            if fp.startswith(prefix):
+                return fp[len(prefix):].lstrip('/')
+        return fp
+
+    def _normalize_vuln_type(vt):
+        """Normalize vuln type for dedup — same logic as orchestrator."""
+        vt = vt.lower().strip()
+        if any(k in vt for k in ['hardcoded', 'secret', 'credential', 'api_key', 'token', 'aws_key', 'private_key', 'high_entropy']):
+            return 'hardcoded_credential'
+        if any(k in vt for k in ['sql_injection', 'sqli', 'nosql']):
+            return 'sql_injection'
+        if any(k in vt for k in ['command_injection', 'cmdi', 'os_command', 'code_injection', 'unsafe_eval']):
+            return 'code_injection'
+        if any(k in vt for k in ['xss', 'cross_site']):
+            return 'xss'
+        if any(k in vt for k in ['weak_hash', 'weak_crypto', 'weak_encryption']):
+            return 'weak_crypto'
+        if any(k in vt for k in ['path_traversal', 'directory_traversal']):
+            return 'path_traversal'
+        if any(k in vt for k in ['ssrf', 'internal_network']):
+            return 'ssrf'
+        if any(k in vt for k in ['insufficient_logging', 'missing_security_logging']):
+            return 'logging_failure'
+        return vt
+
     existing_map = {}
     existing_findings = (
         db.query(Finding)
@@ -910,16 +1304,24 @@ def _persist_scan_findings(
         .all()
     )
     for ef in existing_findings:
-        key = (ef.file_path, ef.line_number, ef.vuln_type)
+        key = (ef.file_path, ef.line_number, _normalize_vuln_type(ef.vuln_type or ''))
         existing_map[key] = ef
 
     seen_keys = set()
     for f_data in findings_list:
-        fp = f_data.get("file_path", "") or ""
+        fp = _normalize_path(f_data.get("file_path", "") or "")
         ln = f_data.get("line_number", 0) or 0
-        vt = f_data.get("vuln_type", "") or f_data.get("description", "unknown")
+        raw_vt = f_data.get("vuln_type", "") or f_data.get("type", "") or f_data.get("description", "unknown")
+        vt = _normalize_vuln_type(raw_vt)
         key = (fp, ln, vt)
+
+        # Skip duplicates within the same scan batch
+        if key in seen_keys:
+            continue
         seen_keys.add(key)
+
+        # Update the file_path in f_data to the normalized version
+        f_data["file_path"] = fp
 
         existing = existing_map.get(key)
         if existing:
@@ -939,20 +1341,41 @@ def _persist_scan_findings(
             db.add(event)
             db.execute(scan_findings.insert().values(scan_id=scan.id, finding_id=existing.id))
         else:
-            # Check IGNORED
+            # Check if this exact finding was IGNORED (by file+line+type)
             ignored = (
                 db.query(Finding)
                 .filter(
                     Finding.repo_id == repo.id,
                     Finding.file_path == fp,
                     Finding.line_number == ln,
-                    Finding.vuln_type == vt,
                     Finding.status == VulnStatus.IGNORED,
                 )
                 .first()
             )
             if ignored:
                 db.execute(scan_findings.insert().values(scan_id=scan.id, finding_id=ignored.id))
+                seen_keys.add(key)
+                continue
+
+            # Check if IGNORE_COMPLETELY was used for this vuln_type + file
+            # (any line number in the same file with same vuln_type)
+            ignore_completely_match = (
+                db.query(Finding)
+                .filter(
+                    Finding.repo_id == repo.id,
+                    Finding.file_path == fp,
+                    Finding.status == VulnStatus.IGNORED,
+                    Finding.ignore_category == IgnoreCategory.IGNORE_COMPLETELY,
+                )
+                .all()
+            )
+            skip_this = False
+            for ic in ignore_completely_match:
+                ic_norm = _normalize_vuln_type_global((ic.vuln_type or "").lower().strip())
+                if ic_norm == vt:
+                    skip_this = True
+                    break
+            if skip_this:
                 seen_keys.add(key)
                 continue
 
@@ -979,6 +1402,7 @@ def _persist_scan_findings(
                 ai_verdict=f_data.get("ai_verdict"),
                 ai_confidence=f_data.get("ai_confidence"),
                 ai_reasoning=f_data.get("ai_reasoning"),
+                verification_status=f_data.get("verification_status") or "UNVERIFIED",
                 remediation=f_data.get("remediation") or f_data.get("recommendation") or "",
                 exploit_example=f_data.get("exploit_example") or "",
                 secure_fix=f_data.get("secure_fix") or "",
@@ -1044,6 +1468,7 @@ async def scan_project(request: ScanRequest) -> dict:
 async def scan_github(
     request: ScanGitHubRequest,
     x_github_token: Optional[str] = Header(default=None, alias="X-GitHub-Token"),
+    current_user: Optional[User] = Depends(get_current_user),
 ) -> dict:
     if not GIT_AVAILABLE:
         raise HTTPException(status_code=500, detail="GitPython required. Install: pip install GitPython")
@@ -1152,6 +1577,27 @@ async def scan_github(
                 safe.get("stats", {}), db,
             )
             safe["scan_id"] = scan_id
+
+            # Auto-assign repo access for dev users who triggered this scan
+            if current_user and current_user.role in (UserRole.DEVELOPER, UserRole.VIEWER):
+                repo_name = clone_url.rstrip("/").split("/")[-1].replace(".git", "")
+                if "/" in clone_url:
+                    parts = clone_url.rstrip("/").replace(".git", "").split("/")
+                    if len(parts) >= 2:
+                        repo_name = f"{parts[-2]}/{parts[-1]}"
+                db_repo = db.query(Repository).filter(Repository.name == repo_name).first()
+                if db_repo:
+                    existing = db.execute(
+                        user_repo_access.select().where(
+                            user_repo_access.c.user_id == current_user.id,
+                            user_repo_access.c.repo_id == db_repo.id,
+                        )
+                    ).fetchone()
+                    if not existing:
+                        db.execute(user_repo_access.insert().values(
+                            user_id=current_user.id, repo_id=db_repo.id
+                        ))
+                        db.commit()
         except Exception as exc:
             log.warning("[Persist] Failed to save findings: %s", exc)
 
@@ -1172,8 +1618,11 @@ def list_vulnerabilities(
     current_user: User = Depends(get_current_user),
 ):
     q = db.query(Finding)
+    # Exclude FIXED and IGNORED by default; caller must explicitly pass status= to see them
     if status:
         q = q.filter(Finding.status == status)
+    else:
+        q = q.filter(Finding.status == VulnStatus.OPEN)
     if severity:
         q = q.filter(Finding.severity == severity)
     total = q.count()
@@ -1214,25 +1663,260 @@ def get_vulnerability(
     return d
 
 
+# ── Ignore System ──────────────────────────────────────────────────────────
+
+class IgnoreRequest(BaseModel):
+    category: str  # IGNORE_HERE | IGNORE_COMPLETELY | FALSE_POSITIVE
+    reason: str    # Required, min 5 chars
+
+
 @app.post("/api/vulnerabilities/{vuln_id}/ignore")
 def ignore_vulnerability(
     vuln_id: int,
-    notes: Optional[str] = Query(None),
+    body: IgnoreRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin),
 ):
+    """Ignore a vulnerability with category and reason (admin only)."""
     f = db.query(Finding).filter(Finding.id == vuln_id).first()
     if not f:
         raise HTTPException(status_code=404, detail="Vulnerability not found")
+
+    if len(body.reason.strip()) < 5:
+        raise HTTPException(status_code=400, detail="Reason must be at least 5 characters")
+
+    # Validate category
+    try:
+        cat = IgnoreCategory(body.category)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid category. Use: IGNORE_HERE, IGNORE_COMPLETELY, FALSE_POSITIVE")
+
+    now = datetime.now(timezone.utc)
     f.status = VulnStatus.IGNORED
+    f.ignore_category = cat
+    f.ignore_reason = body.reason.strip()
+    f.ignored_by = current_user.id
+    f.ignored_at = now
+
     event = VulnerabilityEvent(
-        finding_id=f.id, event_type=EventType.IGNORED,
+        finding_id=f.id,
+        event_type=EventType.IGNORED,
         user_id=current_user.id,
-        notes=notes or f"Manually ignored by {current_user.username}",
+        notes=f"[{cat.value}] {body.reason.strip()} (by {current_user.username})",
     )
     db.add(event)
     db.commit()
-    return {"message": f"Vulnerability {vuln_id} ignored", "status": "IGNORED"}
+    return {
+        "message": f"Vulnerability {vuln_id} ignored",
+        "status": "IGNORED",
+        "category": cat.value,
+        "ignored_by": current_user.username,
+        "ignored_at": now.isoformat(),
+    }
+
+
+class BulkIgnoreRequest(BaseModel):
+    finding_ids: List[int]
+    category: str
+    reason: str
+
+
+@app.post("/api/vulnerabilities/bulk-ignore")
+def bulk_ignore_vulnerabilities(
+    body: BulkIgnoreRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """Bulk ignore multiple vulnerabilities with the same category/reason (admin only)."""
+    if len(body.reason.strip()) < 5:
+        raise HTTPException(status_code=400, detail="Reason must be at least 5 characters")
+    try:
+        cat = IgnoreCategory(body.category)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid category")
+
+    now = datetime.now(timezone.utc)
+    ignored_count = 0
+
+    for fid in body.finding_ids:
+        f = db.query(Finding).filter(Finding.id == fid).first()
+        if not f or f.status == VulnStatus.IGNORED:
+            continue
+
+        f.status = VulnStatus.IGNORED
+        f.ignore_category = cat
+        f.ignore_reason = body.reason.strip()
+        f.ignored_by = current_user.id
+        f.ignored_at = now
+
+        event = VulnerabilityEvent(
+            finding_id=f.id,
+            event_type=EventType.IGNORED,
+            user_id=current_user.id,
+            notes=f"[{cat.value}] [BULK] {body.reason.strip()} (by {current_user.username})",
+        )
+        db.add(event)
+        ignored_count += 1
+
+    db.commit()
+    return {"message": f"{ignored_count} vulnerabilities ignored", "ignored_count": ignored_count}
+
+
+# NOTE: This route MUST be defined BEFORE the /{vuln_id} routes to avoid path conflicts
+@app.get("/api/vulnerabilities/ignored")
+def list_ignored_vulnerabilities(
+    limit: int = Query(200, ge=1, le=1000),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """List all ignored vulnerabilities with their ignore metadata."""
+    findings = (
+        db.query(Finding)
+        .filter(Finding.status == VulnStatus.IGNORED)
+        .order_by(Finding.ignored_at.desc().nullslast())
+        .limit(limit)
+        .all()
+    )
+    result = []
+    for f in findings:
+        d = _finding_to_dict(f)
+        # Get the user who ignored it
+        if f.ignored_by:
+            u = db.query(User).filter(User.id == f.ignored_by).first()
+            d["ignored_by_username"] = u.username if u else None
+        result.append(d)
+    return {"total": len(result), "findings": result}
+
+
+@app.get("/api/vulnerabilities/{vuln_id}/related")
+def get_related_vulnerabilities(
+    vuln_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Find related/grouped violations for a finding.
+
+    Uses the same deduplication key as the dashboard so that:
+    - SCA findings: all entries with the same advisory (CVE/GHSA + file) are shown,
+      including identical package scan results that were collapsed in the main view.
+    - SAST findings: same-normalized-vuln-type findings across the repo are shown,
+      with same-file occurrences listed first.
+    FIXED and IGNORED findings are excluded.
+    """
+    f = db.query(Finding).filter(Finding.id == vuln_id).first()
+    if not f:
+        raise HTTPException(status_code=404, detail="Vulnerability not found")
+
+    norm = _normalize_vuln_type_global((f.vuln_type or "").lower().strip())
+    source_file = (f.file_path or "").lower()
+    fp = source_file
+
+    # Determine if this is an SCA finding using same logic as _deduplicate_findings
+    is_sca = (
+        (f.scan_type or "").upper() == "SCA"
+        or (f.rule_id or "").upper().startswith("SCA-")
+        or bool(f.cve_id)
+        or bool(f.package)
+        or "package.json" in fp
+        or "requirements.txt" in fp
+        or "pipfile" in fp
+        or "go.sum" in fp
+        or "pom.xml" in fp
+        or "yarn.lock" in fp
+    )
+
+    # All OPEN findings (exclude self, exclude FIXED/IGNORED)
+    all_findings = (
+        _fp_base_query(db)
+        .filter(Finding.id != vuln_id)
+        .order_by(Finding.last_seen.desc())
+        .limit(1000)
+        .all()
+    )
+
+    same_file = []   # exact duplicates (same advisory + same file for SCA; same line for SAST)
+    cross_file = []  # same type, different file
+
+    # For SCA: compute the advisory key of the source finding
+    if is_sca:
+        src_cve = (f.cve_id or "").strip().upper()
+        src_pkg = (f.package or "").strip().lower()
+        src_ver = (f.version or "").strip()
+        src_rule = (f.rule_id or "").strip().upper()
+        src_advisory = src_cve or src_rule or f"{src_pkg}@{src_ver}" or norm
+
+    for rf in all_findings:
+        rf_norm = _normalize_vuln_type_global((rf.vuln_type or "").lower().strip())
+        rf_fp = (rf.file_path or "").lower()
+        d = _finding_to_dict(rf)
+
+        if is_sca:
+            # For SCA: include findings that share the same advisory in the same file
+            # (these are the exact duplicates that were collapsed in the dashboard)
+            # Also include same-type findings from other files as cross-file related
+            rf_cve = (rf.cve_id or "").strip().upper()
+            rf_pkg = (rf.package or "").strip().lower()
+            rf_ver = (rf.version or "").strip()
+            rf_rule = (rf.rule_id or "").strip().upper()
+            rf_advisory = rf_cve or rf_rule or f"{rf_pkg}@{rf_ver}" or rf_norm
+
+            if rf_advisory == src_advisory and rf_fp == source_file:
+                d["relation"] = "same_file"
+                d["relation_label"] = "duplicate"
+                same_file.append(d)
+            elif rf_norm == norm and rf_fp != source_file:
+                d["relation"] = "cross_file"
+                d["relation_label"] = "same advisory, different file"
+                cross_file.append(d)
+        else:
+            # For SAST: group by same normalized type
+            if rf_norm != norm:
+                continue
+            if rf_fp == source_file:
+                d["relation"] = "same_file"
+                d["relation_label"] = "same file"
+                same_file.append(d)
+            else:
+                d["relation"] = "cross_file"
+                d["relation_label"] = "different file"
+                cross_file.append(d)
+
+    related = same_file + cross_file   # same-file duplicates first
+
+    return {
+        "source_id": vuln_id,
+        "source_vuln_type": f.vuln_type,
+        "normalized_type": norm,
+        "is_sca": is_sca,
+        "same_file_count": len(same_file),
+        "cross_file_count": len(cross_file),
+        "total": len(related),
+        "findings": related,
+    }
+
+
+def _normalize_vuln_type_global(vt):
+    """Global version of vuln_type normalizer for related violations matching."""
+    vt = vt.lower().strip()
+    if any(k in vt for k in ['hardcoded', 'secret', 'credential', 'api_key', 'token', 'aws_key', 'private_key', 'high_entropy', 'high-entropy']):
+        return 'hardcoded_credential'
+    if any(k in vt for k in ['sql_injection', 'sqli', 'nosql']):
+        return 'sql_injection'
+    if any(k in vt for k in ['command_injection', 'cmdi', 'os_command', 'code_injection', 'unsafe_eval']):
+        return 'code_injection'
+    if any(k in vt for k in ['xss', 'cross_site', 'cross-site']):
+        return 'xss'
+    if any(k in vt for k in ['weak_hash', 'weak_crypto', 'weak_encryption', 'weak encryption']):
+        return 'weak_crypto'
+    if any(k in vt for k in ['path_traversal', 'directory_traversal']):
+        return 'path_traversal'
+    if any(k in vt for k in ['ssrf', 'internal_network', 'internal network']):
+        return 'ssrf'
+    if any(k in vt for k in ['insufficient_logging', 'missing_security_logging', 'insufficient logging']):
+        return 'logging_failure'
+    if any(k in vt for k in ['http_used', 'http used', 'insecure_transport', 'insecure transport']):
+        return 'insecure_transport'
+    return vt
 
 
 def _finding_to_dict(f: Finding) -> dict:
@@ -1259,6 +1943,7 @@ def _finding_to_dict(f: Finding) -> dict:
         "ai_verdict": f.ai_verdict,
         "ai_confidence": f.ai_confidence,
         "ai_reasoning": f.ai_reasoning,
+        "verification_status": f.verification_status or "UNVERIFIED",
         "remediation": f.remediation,
         "exploit_example": f.exploit_example,
         "secure_fix": f.secure_fix,
@@ -1266,6 +1951,10 @@ def _finding_to_dict(f: Finding) -> dict:
         "version": f.version,
         "exploit_analysis": f.exploit_analysis,
         "exploit_confirmed": f.exploit_confirmed,
+        "ignore_category": f.ignore_category.value if f.ignore_category else None,
+        "ignore_reason": f.ignore_reason,
+        "ignored_by": f.ignored_by,
+        "ignored_at": f.ignored_at.isoformat() if f.ignored_at else None,
     }
 
 
@@ -1276,12 +1965,9 @@ def get_stats(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    # Use FP-filtered queries to exclude false positives >79%
+    # _fp_base_query already excludes FIXED, IGNORED, and FP findings
     base = _fp_base_query(db)
-    total = base.count()
-    open_c = base.filter(Finding.status == VulnStatus.OPEN).count()
-    fixed_c = base.filter(Finding.status == VulnStatus.FIXED).count()
-    ignored_c = base.filter(Finding.status == VulnStatus.IGNORED).count()
+    total = base.count()  # All are OPEN after the base filter
     repos = db.query(Repository).count()
     scans = db.query(Scan).count()
 
@@ -1291,9 +1977,7 @@ def get_stats(
 
     return {
         "total_findings": total,
-        "open_findings": open_c,
-        "fixed_findings": fixed_c,
-        "ignored_findings": ignored_c,
+        "open_findings": total,
         "total_repos": repos,
         "total_scans": scans,
         "high_severity": sev_counts.get("CRITICAL", 0) + sev_counts.get("HIGH", 0),
@@ -1326,11 +2010,9 @@ def get_analytics(
         for s in scans
     ]
 
-    # Status distribution (excluding FP >79%)
+    # Status distribution — only OPEN findings (FIXED/IGNORED excluded at base query level)
     status_dist = {
-        "OPEN": base.filter(Finding.status == VulnStatus.OPEN).count(),
-        "FIXED": base.filter(Finding.status == VulnStatus.FIXED).count(),
-        "IGNORED": base.filter(Finding.status == VulnStatus.IGNORED).count(),
+        "OPEN": base.count(),
     }
 
     return {

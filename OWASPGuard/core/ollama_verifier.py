@@ -20,7 +20,74 @@ log = logging.getLogger(__name__)
 _DEFAULT_MODEL = "phi3:mini"
 _MIN_ML_CONFIDENCE = 0.30    # verify findings above this ML score (or no ML score)
 _MAX_FINDINGS     = 100      # safety cap
-_FP_SUPPRESS_THRESHOLD = 0.80  # suppress if AI says FP with >= 80% confidence
+_FP_SUPPRESS_THRESHOLD = 0.65  # suppress if AI says FP with >= 65% confidence (was 0.80)
+
+
+# ---------------------------------------------------------------------------
+# Pre-verification heuristic filter
+# ---------------------------------------------------------------------------
+
+def _is_obvious_false_positive(finding: dict) -> bool:
+    """Pre-screen findings to auto-classify obvious false positives.
+    
+    This runs BEFORE sending to Ollama, saving LLM calls and catching
+    FPs that even the LLM sometimes misses. Returns True if the finding
+    is almost certainly a false positive.
+    
+    IMPORTANT: This filter must be CONSERVATIVE — only mark things as FP
+    when we are >95% certain. False negatives (missing an FP) are acceptable;
+    false classifications (marking a TP as FP) are NOT.
+    """
+    line = (finding.get('line_content') or '').lower().strip()
+    file_path = (finding.get('file_path') or '').lower()
+    vuln_type = (finding.get('type') or finding.get('vuln_type') or '').lower()
+    
+    # ── 1. Comments only (NOT imports — imports can indicate vulnerable deps) ──
+    if line.startswith('#') and not line.startswith('#!'):
+        return True
+    if line.startswith('//') or line.startswith('/*'):
+        return True
+    if line.startswith('"""') or line.startswith("'''"):
+        return True
+    
+    # ── 2. Test / mock files ONLY (be precise — not directories) ──
+    import os
+    name = os.path.basename(file_path)
+    if name.startswith('test_') or name.endswith('_test.py') or name.endswith('.test.js') or name.endswith('.test.ts'):
+        return True
+    if name.endswith('.example') or name.endswith('.sample') or name == '.env.example':
+        return True
+    # Mock/fixture directories
+    mock_dirs = ['/mocks/', '/__mocks__/', '/fixtures/', '/mock/']
+    if any(d in file_path for d in mock_dirs):
+        return True
+    
+    # ── 3. Environment variable lookups — only for secret/credential findings ──
+    if any(k in vuln_type for k in ['hardcoded', 'secret', 'api_key', 'credential']):
+        env_lookups = ['os.environ', 'os.getenv', 'environ.get', 'environ[',
+                       'process.env.', 'dotenv']
+        if any(p in line for p in env_lookups):
+            return True
+        
+        # Only exact placeholder matches (very conservative)
+        import re
+        val_match = re.search(r'["\']([^"\']+)["\']', line)
+        if val_match:
+            val = val_match.group(1).lower().strip()
+            placeholders = {
+                'changeme', 'change_me', 'placeholder', 'replace_me',
+                'your_password', 'your_key', 'your_token', 'xxx', '***',
+            }
+            if val in placeholders:
+                return True
+    
+    # ── 4. Weak crypto used explicitly for checksums/caching ──
+    if any(k in vuln_type for k in ['weak_hash', 'weak_crypto', 'md5', 'sha1']):
+        safe_contexts = ['checksum', 'etag', 'cache_key', 'fingerprint']
+        if any(p in line for p in safe_contexts):
+            return True
+    
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -78,7 +145,8 @@ def _call_ollama(model: str, prompt: str) -> str:
         resp = _ol.chat(
             model=model,
             messages=[{"role": "user", "content": prompt}],
-            options={"temperature": 0.05, "num_predict": 256},
+            format="json",
+            options={"temperature": 0.05, "num_predict": 512},
         )
         return resp["message"]["content"]
     except Exception as exc:
@@ -197,18 +265,27 @@ TRUE_POSITIVE — ALL of these must be true:
   ✓ The code path is reachable in production
   ✓ Exploitation would cause real security impact
 
-FALSE_POSITIVE — ANY of these makes it a FP:
-  ✗ No user-controlled input reaches the sink
-  ✗ Effective sanitization/validation is present (parameterized queries, escaping, etc.)
-  ✗ The code is in tests, mocks, examples, or documentation
-  ✗ Framework provides built-in protection that the scanner didn't recognize
-  ✗ The "vulnerability" is a safe pattern misidentified by regex matching
-  ✗ The weak crypto/secret is used for non-security purposes
+FALSE_POSITIVE — MUST have CLEAR evidence for at least one:
+  ✗ No user-controlled input reaches the sink AND no hardcoded secret present
+  ✗ Effective sanitization/validation is PROVEN present (parameterized queries, escaping, etc.)
+  ✗ The code is in test files or mock fixtures (NOT just example-looking code)
+  ✗ Framework provides DOCUMENTED built-in protection (e.g., Django ORM for SQLi, React JSX for XSS)
+
+IMPORTANT: Do NOT classify as FALSE_POSITIVE just because:
+  - The code "looks like" it might be safe
+  - You are unsure about the data flow
+  - The finding seems "minor"
+  - You cannot see the full call chain
+  When in doubt, lean toward TRUE_POSITIVE or UNCERTAIN.
 
 UNCERTAIN — Use ONLY when:
   ? The code context is insufficient to determine data flow
   ? The vulnerability depends on runtime configuration not visible in code
   ? The finding spans multiple files and you can only see a fragment
+
+CRITICAL INSTRUCTION: Most static analysis findings from mature scanners ARE real
+vulnerabilities. Your role is to CONFIRM them, not dismiss them. The base rate for
+true positives in this scanner is approximately 60-70%. Maintain this ratio.
 
 ═══════════════════════════════════════════════════════════════
 CONFIDENCE CALIBRATION
@@ -233,14 +310,17 @@ Do NOT include any text before or after the JSON object."""
 
 
 def _parse_json_response(text: str) -> dict:
-    """Robustly extract JSON from LLM output."""
-    # Direct parse
+    """Robustly extract JSON from LLM output with multiple fallback strategies."""
+    if not text:
+        return {}
+
+    # Strategy 1: Direct parse
     try:
         return json.loads(text.strip())
     except json.JSONDecodeError:
         pass
 
-    # Extract from markdown code block
+    # Strategy 2: Extract from markdown code block
     m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
     if m:
         try:
@@ -248,7 +328,15 @@ def _parse_json_response(text: str) -> dict:
         except json.JSONDecodeError:
             pass
 
-    # Grab first { ... } block
+    # Strategy 3: Find the largest JSON object in text (handles nested objects)
+    json_blocks = re.findall(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", text, re.DOTALL)
+    for block in sorted(json_blocks, key=len, reverse=True):
+        try:
+            return json.loads(block)
+        except json.JSONDecodeError:
+            continue
+
+    # Strategy 4: Simple JSON object
     m = re.search(r"\{[^{}]*\}", text, re.DOTALL)
     if m:
         try:
@@ -256,13 +344,501 @@ def _parse_json_response(text: str) -> dict:
         except json.JSONDecodeError:
             pass
 
-    # Heuristic fallback from keywords
-    text_lower = text.lower()
-    if "true_positive" in text_lower or "real vulnerability" in text_lower:
-        return {"verdict": "TRUE_POSITIVE", "confidence": 0.6, "reasoning": text[:200]}
-    if "false_positive" in text_lower or "not a vulnerability" in text_lower:
-        return {"verdict": "FALSE_POSITIVE", "confidence": 0.6, "reasoning": text[:200]}
-    return {}
+    # Strategy 5: Repair garbled JSON values
+    # Handle LLM outputs like: {"verdict": "TRUE_POSITIVE", "confidence": 0surely...}
+    # where the LLM started valid JSON but degenerated into natural language.
+    try:
+        kv_pattern = r'"(\w+)"\s*:\s*"([^"]*?)"'
+        pairs = re.findall(kv_pattern, text)
+        if pairs:
+            repaired = {k: v for k, v in pairs}
+            repaired["_raw_text"] = text[:500]
+            if repaired:
+                return repaired
+    except Exception:
+        pass
+
+    # Strategy 6: Heuristic extraction from natural language when JSON is
+    # completely unrecoverable. Score FP vs TP signals in the reasoning text.
+    result = {"reasoning": text[:500]}
+    text_l = text.lower()
+
+    fp_signals = [
+        "not exploitable", "false positive", "no user-controlled",
+        "effective sanitization", "safely", "not vulnerable",
+        "no evidence", "no direct", "does not directly",
+        "parameterized", "no user input", "no dangerous",
+    ]
+    tp_signals = [
+        "is exploitable", "true positive", "unsanitized",
+        "directly flows", "no sanitization", "user-controlled input",
+        "injectable", "exploitable", "vulnerable",
+    ]
+
+    fp_score = sum(1 for s in fp_signals if s in text_l)
+    tp_score = sum(1 for s in tp_signals if s in text_l)
+
+    if fp_score > tp_score:
+        result["verdict"] = "FALSE_POSITIVE"
+        result["confidence"] = min(0.8, 0.4 + fp_score * 0.1)
+        log.info("[Ollama] Heuristic override: reasoning says FP (FP=%d, TP=%d)", fp_score, tp_score)
+    elif tp_score > fp_score:
+        result["verdict"] = "TRUE_POSITIVE"
+        result["confidence"] = min(0.8, 0.4 + tp_score * 0.1)
+    else:
+        result["verdict"] = "UNCERTAIN"
+        result["confidence"] = 0.3
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Rule-Based Heuristic Classifier (fallback when Ollama unavailable)
+# ---------------------------------------------------------------------------
+
+def _heuristic_classify(finding: dict) -> dict:
+    """Classify a finding as TP/FP/UNCERTAIN using rule-based heuristics.
+    
+    This provides a verdict for EVERY finding, even when Ollama is not available.
+    Returns dict with verdict, confidence, reasoning, verification_status.
+    
+    Design principle: When there are CLEAR signals, classify accordingly.
+    When there are NO signals, return UNCERTAIN — NOT a blind TRUE_POSITIVE.
+    This prevents the "high confirmed count with no real confirmation" problem.
+    """
+    line = (finding.get('line_content') or finding.get('code_snippet') or '').lower().strip()
+    file_path = (finding.get('file_path') or '').lower()
+    vuln_type = (finding.get('type') or finding.get('vuln_type') or '').lower()
+    desc = (finding.get('description') or '').lower()
+    severity = (finding.get('severity') or 'MEDIUM').upper()
+    ml_conf = finding.get('ml_confidence')
+    scan_type = (finding.get('scan_type') or '').upper()
+    rule_id = (finding.get('rule_id') or '').lower()
+    package = (finding.get('package') or '').lower()
+    cve_id = (finding.get('cve_id') or '').upper()
+    
+    import os
+    fname = os.path.basename(file_path)
+    
+    # ── Score accumulators ──
+    tp_score = 0
+    fp_score = 0
+    reasons = []
+    
+    # ══════════════════════════════════════════════════════════════════
+    # SCA / Dependency Findings — specialized handling
+    # ══════════════════════════════════════════════════════════════════
+    is_sca = (scan_type == 'SCA' or rule_id.startswith('sca-') or 
+              'dependency' in desc or 'vulnerable' in desc and package)
+    
+    if is_sca:
+        result = _classify_sca_finding(finding, package, cve_id, desc, severity)
+        if result:
+            return result
+    
+    # ══════════════════════════════════════════════════════════════════
+    # SAST — Vulnerability-type-specific rules
+    # ══════════════════════════════════════════════════════════════════
+    
+    # --- SQL Injection ---
+    if any(k in vuln_type for k in ['sql_injection', 'sqli', 'sql']):
+        if any(p in line for p in ['format(', 'f"', "f'", '%s' , '.format', '+ ', 'string concat', '" +', "' +"]):
+            tp_score += 3
+            reasons.append("String formatting/concatenation in SQL context")
+        if any(p in line for p in ['.execute(', 'cursor.', 'raw(', 'rawquery', '.raw_sql', 'db.execute']):
+            tp_score += 2
+            reasons.append("Direct SQL execution detected")
+        if any(p in line for p in ['parameterized', '?', '%s,', 'bind', 'prepare', 'sqlalchemy', 'orm.']):
+            fp_score += 3
+            reasons.append("Parameterized query / ORM pattern detected")
+        if 'django' in file_path and '.objects.' in line:
+            fp_score += 3
+            reasons.append("Django ORM provides built-in SQL injection protection")
+    
+    # --- XSS ---
+    if any(k in vuln_type for k in ['xss', 'cross_site', 'cross-site']):
+        if any(p in line for p in ['innerhtml', 'document.write', 'v-html', 'dangerouslysetinnerhtml']):
+            tp_score += 4
+            reasons.append("Dangerous DOM manipulation")
+        if file_path.endswith(('.jsx', '.tsx')):
+            fp_score += 3
+            reasons.append("React JSX auto-escapes output")
+        if any(p in line for p in ['escape(', 'sanitize(', 'dompurify', 'bleach', 'markupsafe', 'jinja2']):
+            fp_score += 3
+            reasons.append("Sanitization function in use")
+        if 'template' in vuln_type and ('jinja2' in desc or 'autoescape' in desc):
+            fp_score += 2
+            reasons.append("Template engine with auto-escaping")
+    
+    # --- Command Injection ---
+    if any(k in vuln_type for k in ['command_injection', 'cmd_injection', 'os_command', 'rce', 'code_injection']):
+        if any(p in line for p in ['os.system(', 'subprocess.call(', 'shell=true', 'exec(', 'eval(', 'os.popen(']):
+            tp_score += 4
+            reasons.append("Direct OS command execution")
+        if any(p in line for p in ['shlex.quote', 'subprocess.run([', 'shell=false', 'pipes.quote']):
+            fp_score += 3
+            reasons.append("Safe subprocess invocation pattern")
+        # eval/exec with string literal (not variable) is less dangerous
+        if ('eval(' in line or 'exec(' in line) and ('"' in line or "'" in line):
+            import re as _re
+            if _re.search(r'(eval|exec)\s*\(\s*["\']', line):
+                fp_score += 1
+                reasons.append("eval/exec with string literal, reduced risk")
+    
+    # --- SSRF ---
+    if any(k in vuln_type for k in ['ssrf', 'server_side_request']):
+        if any(p in line for p in ['requests.get(', 'urllib', 'fetch(', 'http.get(', 'urlopen(']):
+            tp_score += 2
+            reasons.append("HTTP request with potential user-controlled URL")
+        if any(p in line for p in ['localhost', '127.0.0.1', 'hardcoded', 'https://api.']):
+            fp_score += 2
+            reasons.append("Hardcoded/internal URL endpoint")
+        # Check if URL comes from user input
+        if any(p in line for p in ['request.', 'req.params', 'req.query', 'req.body', 'args[']):
+            tp_score += 2
+            reasons.append("URL derived from user input")
+    
+    # --- Path Traversal ---
+    if any(k in vuln_type for k in ['path_traversal', 'directory_traversal', 'lfi']):
+        if any(p in line for p in ['open(', 'os.path.join(', 'readfile', 'fs.read', 'file_get_contents']):
+            tp_score += 2
+            reasons.append("File operation with potential path injection")
+        if any(p in line for p in ['os.path.basename(', 'realpath(', 'abspath(', 'secure_filename']):
+            fp_score += 3
+            reasons.append("Path sanitization in use")
+    
+    # --- Hardcoded Secrets ---
+    if any(k in vuln_type for k in ['hardcoded', 'secret', 'api_key', 'password', 'token', 'credential', 'entropy', 'high_entropy', 'high-entropy']):
+        if any(p in line for p in ['os.environ', 'os.getenv', 'process.env', 'dotenv', 'config.get', 'vault.', 'ssm.']):
+            fp_score += 4
+            reasons.append("Environment variable / secret manager lookup, not hardcoded")
+        elif any(p in line for p in ['example', 'placeholder', 'changeme', 'your_', 'xxx', '***', 'replace_me', 'dummy', 'test_key']):
+            fp_score += 3
+            reasons.append("Placeholder/example value, not a real secret")
+        elif any(p in line for p in ['= "', "= '", '= `']):
+            import re
+            val_match = re.search(r'["\']([^"\']{8,})["\']', line)
+            if val_match:
+                val = val_match.group(1)
+                unique_ratio = len(set(val)) / len(val) if len(val) > 0 else 0
+                if unique_ratio > 0.6 and len(val) >= 16:  # high character diversity + long enough
+                    tp_score += 4
+                    reasons.append(f"High-entropy string literal ({len(val)} chars, {unique_ratio:.0%} unique)")
+                elif unique_ratio > 0.5 and len(val) >= 10:
+                    tp_score += 2
+                    reasons.append(f"Moderate-entropy string ({len(val)} chars)")
+                else:
+                    fp_score += 2
+                    reasons.append("Low-entropy string, likely not a real secret")
+            else:
+                tp_score += 1
+                reasons.append("String assignment in secret context")
+    
+    # --- Weak Crypto ---
+    if any(k in vuln_type for k in ['weak_crypto', 'weak_hash', 'md5', 'sha1', 'des', 'rc4', 'weak_encryption', 'weak encryption']):
+        if any(p in line for p in ['password', 'auth', 'token', 'encrypt', 'hmac', 'sign', 'verify', 'key_derivation']):
+            tp_score += 3
+            reasons.append("Weak crypto used for security-sensitive operation")
+        elif any(p in line for p in ['checksum', 'etag', 'cache', 'fingerprint', 'digest', 'hash_file', 'content_hash']):
+            fp_score += 3
+            reasons.append("Weak hash used for non-security purpose (checksum/cache)")
+        else:
+            tp_score += 1
+            reasons.append("Weak cryptographic algorithm detected")
+    
+    # --- HTTP vs HTTPS ---
+    if any(k in vuln_type for k in ['http_', 'insecure_transport', 'cleartext', 'http_used', 'http used']):
+        if 'http://' in line:
+            if any(p in line for p in ['localhost', '127.0.0.1', '0.0.0.0', '[::1]']):
+                fp_score += 3
+                reasons.append("HTTP used for localhost/development only")
+            else:
+                tp_score += 2
+                reasons.append("HTTP used for non-local endpoint")
+        else:
+            fp_score += 1
+            reasons.append("No direct HTTP URL found in line")
+    
+    # --- Deserialization ---
+    if any(k in vuln_type for k in ['deserialization', 'pickle', 'yaml_unsafe']):
+        if any(p in line for p in ['pickle.loads', 'pickle.load', 'yaml.load(', 'yaml.unsafe_load']):
+            tp_score += 4
+            reasons.append("Unsafe deserialization function call")
+        elif any(p in line for p in ['yaml.safe_load', 'yaml.SafeLoader', 'json.loads']):
+            fp_score += 3
+            reasons.append("Safe deserialization method used")
+        else:
+            tp_score += 2
+            reasons.append("Potential unsafe deserialization context")
+    
+    # --- CSRF ---
+    if any(k in vuln_type for k in ['csrf', 'cross_site_request_forgery']):
+        if any(p in line for p in ['csrf_exempt', '@csrf_exempt', 'csrf_protect(false)']):
+            tp_score += 3
+            reasons.append("CSRF protection explicitly disabled")
+        elif any(p in line for p in ['csrf_token', 'csrfmiddleware', '_csrf', 'x-csrf-token']):
+            fp_score += 3
+            reasons.append("CSRF token/middleware in use")
+        else:
+            tp_score += 1
+            reasons.append("CSRF vulnerability context")
+    
+    # --- Insecure Design / Missing Validation ---
+    if any(k in vuln_type for k in ['insecure_design', 'missing_validation', 'input_validation', 'race_condition']):
+        tp_score += 1
+        reasons.append("Design-level issue requires manual review")
+    
+    # --- Logging/Monitoring Failures ---
+    if any(k in vuln_type for k in ['insufficient_logging', 'missing_security_logging', 'logging_failure', 'missing_logging']):
+        if any(p in line for p in ['logging.', 'logger.', 'log.info', 'log.warning', 'console.log', 'winston']):
+            fp_score += 2
+            reasons.append("Logging framework already in use")
+        else:
+            tp_score += 1
+            reasons.append("Missing security logging")
+    
+    # --- CI/CD Security ---
+    if any(k in vuln_type for k in ['cicd', 'ci_cd', 'pipeline', 'github_actions', 'workflow']):
+        if any(p in desc for p in ['pull_request_target', 'script injection', 'untrusted input']):
+            tp_score += 3
+            reasons.append("CI/CD pipeline exposed to untrusted input")
+        elif any(p in desc for p in ['pinned', 'latest tag', 'unpinned']):
+            tp_score += 1
+            reasons.append("Unpinned CI/CD action — low-to-medium risk")
+        else:
+            tp_score += 1
+            reasons.append("CI/CD configuration issue")
+    
+    # --- IaC Security ---
+    if any(k in vuln_type for k in ['iac', 'terraform', 'docker', 'kubernetes', 'k8s', 'cloudformation']):
+        if any(p in desc for p in ['privilege', 'root', 'admin', 'wildcard', '0.0.0.0', 'public']):
+            tp_score += 2
+            reasons.append("IaC configuration with excessive permissions")
+        elif any(p in desc for p in ['encryption', 'logging', 'monitoring']):
+            tp_score += 1
+            reasons.append("IaC missing security best practice")
+        else:
+            tp_score += 1
+            reasons.append("Infrastructure configuration concern")
+    
+    # --- Access Control ---
+    if any(k in vuln_type for k in ['access_control', 'authorization', 'idor', 'privilege_escalation', 'broken_access']):
+        if any(p in line for p in ['@login_required', '@permission_required', 'authorize', 'rbac', 'acl']):
+            fp_score += 2
+            reasons.append("Authorization decorator/check present")
+        else:
+            tp_score += 2
+            reasons.append("Access control issue — needs review")
+    
+    # ══════════════════════════════════════════════════════════════════
+    # CONTEXT-BASED ADJUSTMENTS (apply to all types)
+    # ══════════════════════════════════════════════════════════════════
+    
+    # Test files lean FP
+    if fname.startswith('test_') or fname.endswith(('_test.py', '.test.js', '.test.ts', '.spec.js', '.spec.ts')):
+        fp_score += 3
+        reasons.append("Test file — findings are typically not exploitable in production")
+    
+    # Documentation / example files
+    if any(d in file_path for d in ['/docs/', '/examples/', '/example/', '/demo/', '/samples/']):
+        fp_score += 2
+        reasons.append("Documentation/example file")
+    
+    # Vendor / third-party code
+    if any(d in file_path for d in ['/node_modules/', '/vendor/', '/dist/', '/build/', '/.venv/', '/site-packages/']):
+        fp_score += 3
+        reasons.append("Third-party/vendored code — not under developer control")
+    
+    # High severity → lean TP (but only slightly)
+    if severity == 'CRITICAL':
+        tp_score += 1
+        reasons.append("Critical severity")
+    elif severity == 'HIGH':
+        tp_score += 1
+    
+    # ML confidence boost
+    if ml_conf is not None:
+        ml_val = float(ml_conf)
+        if ml_val >= 0.75:
+            tp_score += 2
+            reasons.append(f"High ML confidence ({ml_val:.0%})")
+        elif ml_val >= 0.55:
+            tp_score += 1
+        elif ml_val < 0.25:
+            fp_score += 2
+            reasons.append(f"Low ML confidence ({ml_val:.0%})")
+    
+    # Comments
+    if line.startswith('#') or line.startswith('//') or line.startswith('/*'):
+        fp_score += 4
+        reasons.append("Line is a comment")
+    
+    # Import statements — not active code execution (but can indicate vulnerable deps)
+    if line.startswith('import ') or line.startswith('from '):
+        if is_sca:
+            pass  # SCA findings on imports are valid
+        else:
+            fp_score += 2
+            reasons.append("Import statement — declaration, not execution")
+    
+    # ══════════════════════════════════════════════════════════════════
+    # FINAL DECISION
+    # ══════════════════════════════════════════════════════════════════
+    total = tp_score + fp_score
+    if total == 0:
+        # No strong signals in either direction → UNCERTAIN, NOT a confirmed TP
+        # This is the KEY fix: previously this returned TRUE_POSITIVE(0.45)
+        # which inflated the "confirmed" count without any real evidence.
+        return {
+            "verdict": "UNCERTAIN",
+            "confidence": 0.35,
+            "reasoning": "[HEURISTIC] Insufficient context for definitive classification; marking as UNCERTAIN.",
+            "verification_status": "HEURISTIC"
+        }
+    
+    tp_ratio = tp_score / total
+    
+    if tp_score > fp_score:
+        confidence = min(0.82, 0.45 + tp_ratio * 0.37)  # capped lower than AI
+        return {
+            "verdict": "TRUE_POSITIVE",
+            "confidence": round(confidence, 2),
+            "reasoning": f"[HEURISTIC] {'; '.join(reasons[:4])}",
+            "verification_status": "HEURISTIC"
+        }
+    elif fp_score > tp_score:
+        confidence = min(0.80, 0.45 + (1 - tp_ratio) * 0.35)
+        return {
+            "verdict": "FALSE_POSITIVE",
+            "confidence": round(confidence, 2),
+            "reasoning": f"[HEURISTIC] {'; '.join(reasons[:4])}",
+            "verification_status": "HEURISTIC"
+        }
+    else:
+        # Tie — return UNCERTAIN instead of blindly choosing TP
+        return {
+            "verdict": "UNCERTAIN",
+            "confidence": 0.45,
+            "reasoning": f"[HEURISTIC] Mixed signals — cannot determine. {'; '.join(reasons[:3])}",
+            "verification_status": "HEURISTIC"
+        }
+
+
+def _classify_sca_finding(finding: dict, package: str, cve_id: str, desc: str, severity: str) -> dict | None:
+    """Specialized classifier for SCA / dependency vulnerability findings.
+    
+    SCA findings are different from code findings — they are about whether
+    the installed version of a dependency falls within a known-vulnerable range.
+    Returns a verdict dict or None to fall through to generic classifier.
+    """
+    reasons = []
+    tp_score = 0
+    fp_score = 0
+    
+    # CVE/GHSA with real ID = strong signal
+    if cve_id and cve_id not in ('UNKNOWN', 'N/A', ''):
+        tp_score += 3
+        reasons.append(f"Known CVE/GHSA: {cve_id}")
+    else:
+        fp_score += 1
+        reasons.append("No CVE/GHSA ID")
+    
+    # Severity-based scoring for SCA
+    if severity == 'CRITICAL':
+        tp_score += 3
+        reasons.append("Critical severity dependency vulnerability")
+    elif severity == 'HIGH':
+        tp_score += 2
+        reasons.append("High severity dependency vulnerability")
+    elif severity == 'MEDIUM':
+        tp_score += 1
+    elif severity in ('LOW', 'INFO'):
+        fp_score += 1
+        reasons.append("Low-severity dependency issue")
+    
+    # Check if version info is present (more trustworthy if we know the version)
+    version = finding.get('version', '')
+    if version and version not in ('unknown', '?', ''):
+        tp_score += 1
+        reasons.append(f"Known installed version: {version}")
+    else:
+        fp_score += 1
+        reasons.append("Unknown installed version — cannot confirm affected range")
+    
+    # Check for "fixed_version" in description — indicates a real advisory
+    if 'fixed' in desc or 'upgrade' in desc or 'update' in desc:
+        tp_score += 1
+        reasons.append("Fix/upgrade information available")
+    
+    # Dev-only dependencies (test/lint/build tools) are lower risk
+    dev_packages = ['pytest', 'eslint', 'prettier', 'jest', 'mocha', 'chai',
+                    'flake8', 'black', 'mypy', 'pylint', 'tox', 'coverage',
+                    'webpack', 'babel', 'typescript', 'storybook']
+    if package in dev_packages:
+        fp_score += 2
+        reasons.append("Development-only dependency — not deployed to production")
+    
+    total = tp_score + fp_score
+    if total == 0:
+        return None  # fall through to generic
+    
+    tp_ratio = tp_score / total
+    if tp_score > fp_score:
+        confidence = min(0.80, 0.45 + tp_ratio * 0.35)
+        return {
+            "verdict": "TRUE_POSITIVE",
+            "confidence": round(confidence, 2),
+            "reasoning": f"[HEURISTIC-SCA] {'; '.join(reasons[:4])}",
+            "verification_status": "HEURISTIC"
+        }
+    elif fp_score > tp_score:
+        confidence = min(0.78, 0.45 + (1 - tp_ratio) * 0.33)
+        return {
+            "verdict": "FALSE_POSITIVE",
+            "confidence": round(confidence, 2),
+            "reasoning": f"[HEURISTIC-SCA] {'; '.join(reasons[:4])}",
+            "verification_status": "HEURISTIC"
+        }
+    else:
+        return {
+            "verdict": "UNCERTAIN",
+            "confidence": 0.45,
+            "reasoning": f"[HEURISTIC-SCA] Mixed signals. {'; '.join(reasons[:3])}",
+            "verification_status": "HEURISTIC"
+        }
+
+
+def classify_findings_heuristic(findings: list[dict]) -> list[dict]:
+    """Classify ALL findings using rule-based heuristics.
+    
+    Used as fallback when Ollama is not available, ensuring every finding
+    gets a verdict. Tags all findings with verification_status=HEURISTIC.
+    """
+    tp = fp = unc = 0
+    for f in findings:
+        if f.get("ai_verdict") and f["ai_verdict"] != "UNCERTAIN":
+            # Already classified by AI — preserve verification_status
+            if not f.get("verification_status"):
+                f["verification_status"] = "AI_VERIFIED"
+            continue
+        
+        result = _heuristic_classify(f)
+        f["ai_verdict"] = result["verdict"]
+        f["ai_confidence"] = result["confidence"]
+        f["ai_reasoning"] = result["reasoning"]
+        f["verification_status"] = "HEURISTIC"
+        
+        if result["verdict"] == "TRUE_POSITIVE":
+            tp += 1
+        elif result["verdict"] == "FALSE_POSITIVE":
+            fp += 1
+            if result["confidence"] >= 0.65:
+                f["include_in_report"] = False
+        else:
+            unc += 1
+    
+    log.info("[Heuristic] Classified %d findings — TP: %d | FP: %d | UNCERTAIN: %d", tp + fp + unc, tp, fp, unc)
+    return findings
 
 
 # ---------------------------------------------------------------------------
@@ -281,26 +857,46 @@ def verify_findings_with_ollama(
       - Adds ai_verdict, ai_confidence, ai_reasoning
       - Sets include_in_report=False for high-confidence FPs
 
-    Gracefully skips if daemon is not reachable or model not pulled.
+    Falls back to heuristic classification if Ollama is not available.
     """
     if not findings:
         return findings
 
+    # Ensure all findings have verification_status
+    for f in findings:
+        if not f.get("verification_status"):
+            f["verification_status"] = "UNVERIFIED"
+
     # Check Ollama is available
     if not _ensure_ollama_running():
-        log.info("[Ollama] Skipping verification — daemon not available")
-        return findings
+        log.info("[Ollama] Daemon not available — falling back to heuristic classifier")
+        return classify_findings_heuristic(findings)
 
     if not _model_available(model):
-        log.warning("[Ollama] Model '%s' not pulled. Run: ollama pull %s", model, model)
-        return findings
+        log.warning("[Ollama] Model '%s' not pulled — falling back to heuristic classifier", model)
+        return classify_findings_heuristic(findings)
 
     log.info("[Ollama] Starting per-finding verification with %s...", model)
 
-    # Select candidates — verify all findings that don't already have a verdict
+    # ── Pre-verification heuristic filter ──
+    # Auto-classify obvious FPs before spending LLM tokens on them
+    prefilter_count = 0
+    for f in findings:
+        if not f.get("ai_verdict") and _is_obvious_false_positive(f):
+            f["ai_verdict"] = "FALSE_POSITIVE"
+            f["ai_confidence"] = 0.90
+            f["ai_reasoning"] = "[AUTO-FILTERED] Pre-verification heuristic identified this as an obvious false positive (test file, placeholder value, env lookup, or safe context)"
+            f["verification_status"] = "HEURISTIC"
+            f["include_in_report"] = False
+            prefilter_count += 1
+    
+    if prefilter_count:
+        log.info("[Ollama] Pre-filter: %d obvious false positives auto-suppressed", prefilter_count)
+
+    # Select candidates — verify remaining findings that don't already have a verdict
     candidates = []
     for f in findings:
-        # Skip findings that already have an AI verdict (e.g., from a prior scan)
+        # Skip findings that already have an AI verdict (including pre-filtered)
         if f.get("ai_verdict") and f.get("ai_verdict") != "UNCERTAIN":
             continue
         ml_conf = f.get("ml_confidence")
@@ -337,16 +933,53 @@ def verify_findings_with_ollama(
         parsed = _parse_json_response(raw)
 
         verdict    = parsed.get("verdict", "UNCERTAIN")
-        confidence = float(parsed.get("confidence", 0.5))
         reasoning  = str(parsed.get("reasoning", raw[:300]))
+
+        # Safely parse confidence — guard against garbled values like "0surely"
+        raw_conf = parsed.get("confidence", 0.5)
+        try:
+            confidence = float(raw_conf)
+        except (ValueError, TypeError):
+            # Garbled confidence value (e.g. "0surely not...") — extract
+            # leading digits if possible, otherwise default to 0.5
+            m_conf = re.match(r'([\d.]+)', str(raw_conf))
+            confidence = float(m_conf.group(1)) if m_conf else 0.5
+            log.warning("[Ollama] Garbled confidence value '%s' → using %.2f", raw_conf, confidence)
+        confidence = max(0.0, min(1.0, confidence))
 
         # Validate verdict is one of the three expected values
         if verdict not in ("TRUE_POSITIVE", "FALSE_POSITIVE", "UNCERTAIN"):
             verdict = "UNCERTAIN"
 
+        # ─── CONTRADICTION DETECTION ───
+        # The LLM sometimes returns garbled JSON where the verdict field
+        # says TRUE_POSITIVE but the reasoning text clearly says "not
+        # exploitable". Only override when the evidence is OVERWHELMING.
+        reasoning_lower = (reasoning or raw or "").lower()
+        fp_indicators = sum(1 for s in [
+            "not exploitable", "false positive", "effective sanitization",
+            "parameterized", "not vulnerable", "safely handled",
+        ] if s in reasoning_lower)
+        tp_indicators = sum(1 for s in [
+            "is exploitable", "unsanitized", "directly flows",
+            "no sanitization", "injectable", "user-controlled input",
+            "vulnerable", "attack", "exploit",
+        ] if s in reasoning_lower)
+
+        # Only override when FP evidence is OVERWHELMING (4+ signals with no TP signals)
+        if verdict == "TRUE_POSITIVE" and fp_indicators > tp_indicators and fp_indicators >= 4:
+            log.warning(
+                "[Ollama] CONTRADICTION: verdict=TP but reasoning has %d FP signals "
+                "vs %d TP signals for %s:%s — overriding to FP",
+                fp_indicators, tp_indicators, file_name, line,
+            )
+            verdict = "FALSE_POSITIVE"
+            reasoning = f"[AUTO-CORRECTED: LLM verdict contradicted its own reasoning] {reasoning}"
+
         finding["ai_verdict"]    = verdict
         finding["ai_confidence"] = round(confidence, 3)
         finding["ai_reasoning"]  = reasoning
+        finding["verification_status"] = "AI_VERIFIED"
 
         if verdict == "TRUE_POSITIVE":
             tp_count += 1

@@ -539,10 +539,9 @@ class ScanOrchestrator:
         print(f"[+] Config scan complete: {secrets_count} secrets, {config_count} misconfigurations")
     
     def _post_process_findings(self):
-        """Post-process findings: map to OWASP, assess risk."""
+        """Post-process findings: map to OWASP, assess risk, deduplicate, group."""
         # Ensure all findings have OWASP category
         for finding in self.findings:
-            # If OWASP category not set, try to infer from type
             if 'owasp_category' not in finding or not finding.get('owasp_category') or finding.get('owasp_category') == 'UNKNOWN':
                 finding_type = finding.get('type', '').lower()
                 if 'sql' in finding_type or 'injection' in finding_type or 'command' in finding_type or 'nosql' in finding_type:
@@ -570,7 +569,7 @@ class ScanOrchestrator:
                 elif 'dependency' in finding_type or 'cve' in finding_type or 'vulnerable' in finding_type or 'sca' in finding_type.lower():
                     finding['owasp_category'] = 'A06'
                 else:
-                    finding['owasp_category'] = 'A04'  # Default to insecure design
+                    finding['owasp_category'] = 'A04'
         
         # Map to OWASP categories
         self.findings = [self.owasp_mapper.map_finding(f) for f in self.findings]
@@ -579,8 +578,6 @@ class ScanOrchestrator:
         for finding in self.findings:
             if 'severity_score' not in finding:
                 finding['severity_score'] = self.severity_scorer.calculate_severity_score(finding)
-            # Avoid expensive online remediation calls for every finding to keep
-            # post‑processing fast; prefer existing recommendation text.
             if 'remediation' not in finding:
                 finding['remediation'] = finding.get(
                     'recommendation',
@@ -590,14 +587,19 @@ class ScanOrchestrator:
         # Assess risk
         self.findings = self.risk_engine.assess_findings(self.findings)
 
-        # Deduplicate findings — same (file, line, owasp_category) from multiple
-        # scanners produces noisy duplicates; keep the highest severity_score.
+        # ═══════════════════════════════════════════════════════════════
+        # STAGE 1: Aggressive Deduplication
+        # Key = (file_path, line_number, normalized_vuln_type)
+        # This prevents the SAME line being reported multiple times by
+        # different scanners or overlapping regex patterns.
+        # ═══════════════════════════════════════════════════════════════
         seen: dict = {}
         for finding in self.findings:
+            vuln_type = self._normalize_vuln_type(finding)
             key = (
                 finding.get('file_path', ''),
                 finding.get('line_number', 0),
-                finding.get('owasp_category', ''),
+                vuln_type,
             )
             if key not in seen:
                 seen[key] = finding
@@ -607,8 +609,147 @@ class ScanOrchestrator:
                     seen[key] = finding
         self.findings = list(seen.values())
 
+        # ═══════════════════════════════════════════════════════════════
+        # STAGE 2: Smart Vulnerability Grouping
+        # Groups related findings so the UI can display them together:
+        #   - Same secret type + same matched value → one group
+        #   - Same policy violation across files → one group
+        #   - Same CVE across dependency files → one group
+        #   - Same code pattern in same file → one group
+        # Each finding gets: group_id, group_key, group_count
+        # ═══════════════════════════════════════════════════════════════
+        self._assign_groups()
+
         # Sort by severity score (highest first)
         self.findings.sort(key=lambda x: x.get('severity_score', 0), reverse=True)
+
+        print(f"[+] Post-processing complete: {len(self.findings)} unique findings "
+              f"in {len(set(f.get('group_id', '') for f in self.findings))} groups")
+
+    @staticmethod
+    def _normalize_vuln_type(finding: dict) -> str:
+        """Normalize vulnerability type for deduplication.
+        
+        Maps all related types to a single canonical name so that e.g.
+        'hardcoded_password', 'hardcoded_secret', 'hardcoded_api_key' from
+        different scanners don't produce separate findings for the same line.
+        """
+        vuln_type = (finding.get('type') or finding.get('vuln_type') or
+                     finding.get('secret_type') or '').lower().strip()
+        
+        # Hardcoded credentials — all map to one type
+        if any(k in vuln_type for k in ['hardcoded', 'secret', 'credential', 'api_key', 'token', 'aws_key', 'private_key']):
+            return 'hardcoded_credential'
+        
+        # SQL injection variants
+        if any(k in vuln_type for k in ['sql_injection', 'sqli', 'nosql']):
+            return 'sql_injection'
+        
+        # Command injection variants
+        if any(k in vuln_type for k in ['command_injection', 'cmdi', 'os_command', 'code_injection', 'unsafe_eval']):
+            return 'code_injection'
+        
+        # XSS variants
+        if any(k in vuln_type for k in ['xss', 'cross_site_scripting', 'cross-site']):
+            return 'xss'
+        
+        # Weak crypto variants
+        if any(k in vuln_type for k in ['weak_hash', 'weak_crypto', 'weak_encryption', 'md5', 'sha1']):
+            return 'weak_crypto'
+        
+        # Deserialization variants
+        if any(k in vuln_type for k in ['deserialization', 'pickle', 'unsafe_deser']):
+            return 'unsafe_deserialization'
+        
+        # Path traversal variants
+        if any(k in vuln_type for k in ['path_traversal', 'directory_traversal', 'lfi']):
+            return 'path_traversal'
+        
+        # Misc / debug
+        if any(k in vuln_type for k in ['debug', 'debug_enabled', 'debug_mode']):
+            return 'debug_enabled'
+        
+        # Information disclosure
+        if any(k in vuln_type for k in ['info_disclosure', 'information_disclosure', 'info_leak', 'stack_trace']):
+            return 'info_disclosure'
+        
+        return vuln_type or 'unknown'
+
+    def _assign_groups(self):
+        """Assign group_id to each finding based on smart clustering.
+        
+        Grouping strategy (in priority order):
+          1. Same CVE ID → same group (SCA findings)
+          2. Same line content + same vuln type → same group (duplicate code)
+          3. Same secret type + similar match value → same group (secrets)
+          4. Same policy/vuln_type across files → same group (policy violations)
+          5. Everything else → unique group per finding
+        """
+        import hashlib
+        
+        groups: Dict[str, List[Dict]] = {}
+        
+        for finding in self.findings:
+            group_key = self._compute_group_key(finding)
+            finding['group_key'] = group_key
+            
+            if group_key not in groups:
+                # Create a deterministic group_id from the key
+                group_id = hashlib.md5(group_key.encode()).hexdigest()[:12]
+                groups[group_key] = {'id': group_id, 'members': []}
+            
+            groups[group_key]['members'].append(finding)
+        
+        # Assign group_id and group_count to each finding
+        for group_key, group_info in groups.items():
+            group_id = group_info['id']
+            count = len(group_info['members'])
+            for finding in group_info['members']:
+                finding['group_id'] = group_id
+                finding['group_count'] = count
+
+    @staticmethod
+    def _compute_group_key(finding: dict) -> str:
+        """Compute a clustering key for a finding.
+        
+        Findings with the same group key are considered related/duplicate
+        and will be displayed together in the UI.
+        """
+        vuln_type = (finding.get('type') or finding.get('vuln_type') or '').lower()
+        scan_type = (finding.get('scan_type') or '').lower()
+        
+        # ── Strategy 1: SCA — group by CVE ID ──
+        cve_id = finding.get('cve_id', '')
+        if cve_id and cve_id != 'UNKNOWN':
+            return f"cve:{cve_id}"
+        
+        # ── Strategy 2: Secrets — group by secret type + truncated value ──
+        secret_type = finding.get('secret_type', '')
+        if secret_type or any(k in vuln_type for k in ['hardcoded', 'secret', 'credential', 'api_key', 'token']):
+            # Group same secret types together (e.g., all hardcoded passwords)
+            match_val = (finding.get('match') or '')[:15]  # Truncate for privacy
+            stype = secret_type or 'secret'
+            return f"secret:{stype}:{match_val}"
+        
+        # ── Strategy 3: Policy violations — group same policy across files ──
+        policy_types = ['debug_enabled', 'debug_mode', 'cors_wildcard', 'wildcard_hosts',
+                        'ssl_verification_disabled', 'silent_exception', 'weak_permissions',
+                        'plaintext_password', 'missing_auth']
+        if vuln_type in policy_types:
+            return f"policy:{vuln_type}"
+        
+        # ── Strategy 4: Same code pattern — group by line content hash ──
+        line_content = (finding.get('line_content') or '').strip()
+        if line_content:
+            # Same exact line of code with same vuln type = same group
+            import hashlib
+            content_hash = hashlib.md5(line_content.encode()).hexdigest()[:8]
+            return f"code:{vuln_type}:{content_hash}"
+        
+        # ── Strategy 5: Fallback — unique per finding ──
+        file_path = finding.get('file_path', '')
+        line_num = finding.get('line_number', 0)
+        return f"unique:{file_path}:{line_num}:{vuln_type}"
 
     def _run_ai_verification(self):
         """Run Ollama AI verification on ALL findings from all phases.

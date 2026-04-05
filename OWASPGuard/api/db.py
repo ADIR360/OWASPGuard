@@ -111,13 +111,26 @@ class EventType(str, enum.Enum):
     FIXED        = "FIXED"
 
 
+class IgnoreCategory(str, enum.Enum):
+    IGNORE_HERE       = "IGNORE_HERE"        # This specific instance only
+    IGNORE_COMPLETELY = "IGNORE_COMPLETELY"   # Prevent future detections (same vuln_type + file)
+    FALSE_POSITIVE    = "FALSE_POSITIVE"      # Confirmed false positive
+
+
 # ---------------------------------------------------------------------------
-# Association table
+# Association tables
 # ---------------------------------------------------------------------------
 scan_findings = Table(
     "scan_findings", Base.metadata,
     Column("scan_id",    Integer, ForeignKey("scans.id",    ondelete="CASCADE"), primary_key=True),
     Column("finding_id", Integer, ForeignKey("findings.id", ondelete="CASCADE"), primary_key=True),
+)
+
+# Project-level access control: which users have access to which repos
+user_repo_access = Table(
+    "user_repo_access", Base.metadata,
+    Column("user_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+    Column("repo_id", Integer, ForeignKey("repositories.id", ondelete="CASCADE"), primary_key=True),
 )
 
 
@@ -133,6 +146,7 @@ class User(Base):
     role          = Column(SAEnum(UserRole), default=UserRole.DEVELOPER)
     created_at    = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     events        = relationship("VulnerabilityEvent", back_populates="user")
+    assigned_repos = relationship("Repository", secondary=user_repo_access, back_populates="assigned_users")
 
 
 class Repository(Base):
@@ -148,6 +162,7 @@ class Repository(Base):
     webhook_secret = Column(String, nullable=True)       # webhook signature secret
     scan_interval  = Column(Integer, default=28800)      # seconds between auto-scans (8 hours)
     scans          = relationship("Scan", back_populates="repository", cascade="all, delete")
+    assigned_users = relationship("User", secondary=user_repo_access, back_populates="assigned_repos")
 
 
 class Scan(Base):
@@ -197,6 +212,7 @@ class Finding(Base):
     ai_verdict        = Column(String, nullable=True)
     ai_confidence     = Column(Float, nullable=True)
     ai_reasoning      = Column(Text, nullable=True)
+    verification_status = Column(String, default="UNVERIFIED", nullable=True)  # AI_VERIFIED | HEURISTIC | UNVERIFIED
 
     # Remediation
     remediation       = Column(Text, nullable=True)
@@ -210,6 +226,12 @@ class Finding(Base):
     # SCA fields
     package           = Column(String, nullable=True)
     version           = Column(String, nullable=True)
+
+    # Ignore audit trail
+    ignore_category   = Column(SAEnum(IgnoreCategory), nullable=True)
+    ignore_reason     = Column(Text, nullable=True)
+    ignored_by        = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    ignored_at        = Column(DateTime, nullable=True)
 
     created_at        = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
