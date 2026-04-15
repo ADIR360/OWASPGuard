@@ -808,6 +808,47 @@ def fix_repo_urls(
     }
 
 
+@app.post("/api/admin/findings/backfill-context")
+def backfill_context_window(
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """One-shot: populate context_window for all findings that are missing it.
+
+    For findings where context_window is empty or too short, uses:
+    1. Live file resolution (if the original file is still on disk — e.g. local scans)
+    2. Falls back to code_snippet as a single-line placeholder
+
+    Run this once after upgrading to get context for previously stored findings.
+    """
+    findings_missing = db.query(Finding).all()
+    enriched = skipped = 0
+    for f in findings_missing:
+        has_ctx = bool(f.context_window and f.context_window.strip() and
+                       len(f.context_window.strip().splitlines()) >= 3)
+        if has_ctx:
+            skipped += 1
+            continue
+        # Try live file enrichment
+        live = _enrich_context_window(f.file_path or "", f.line_number or 0)
+        if live.strip():
+            f.context_window = live
+            if not f.code_snippet or not f.code_snippet.strip():
+                lines = live.splitlines()
+                vuln_idx = min(10, len(lines) - 1)
+                f.code_snippet = lines[vuln_idx] if lines else ""
+            enriched += 1
+        elif f.code_snippet and f.code_snippet.strip():
+            # Fallback: use code_snippet as context_window (single line is better than nothing)
+            if not f.context_window or not f.context_window.strip():
+                f.context_window = f.code_snippet
+            skipped += 1
+        else:
+            skipped += 1
+    db.commit()
+    return {"enriched": enriched, "skipped": skipped, "total": enriched + skipped}
+
+
 # ============================= GITHUB INTEGRATION ===========================
 
 class GitHubConnectRequest(BaseModel):
@@ -1246,6 +1287,44 @@ def _deduplicate_findings(findings: list):
     return unique_findings
 
 
+@app.get("/api/dashboard/filter-meta")
+def dashboard_filter_meta(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Return distinct values available for dashboard filters — fast single query."""
+    from sqlalchemy import distinct
+    base = _fp_base_query(db)
+    # Severities present (ordered)
+    sev_order = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
+    severities = [
+        s for s in sev_order
+        if base.filter(Finding.severity == s).count() > 0
+    ]
+    # OWASP categories present
+    owasp_rows = (
+        db.query(distinct(Finding.owasp_category))
+        .join(base.subquery(), Finding.id == base.subquery().c.id, isouter=False)
+        .all()
+    )
+    # Fast alternative: just query distinct values from the filtered set
+    all_open = base.with_entities(Finding.owasp_category, Finding.scan_type, Finding.vuln_type, Finding.repo_id).all()
+    owasp_set = sorted({r.owasp_category for r in all_open if r.owasp_category and r.owasp_category.strip()})
+    scan_types = sorted({r.scan_type.upper() for r in all_open if r.scan_type and r.scan_type.strip()})
+    repos_raw = {r.repo_id for r in all_open if r.repo_id}
+    repos = []
+    for rid in sorted(repos_raw):
+        repo = db.query(Repository).filter(Repository.id == rid).first()
+        repos.append({"id": rid, "name": repo.name if repo else str(rid)})
+
+    return {
+        "severities": severities,
+        "owasp_categories": owasp_set,
+        "scan_types": scan_types,
+        "repos": repos,
+    }
+
+
 @app.get("/api/dashboard/findings")
 def dashboard_findings(
     limit: int = Query(500, ge=1, le=2000),
@@ -1253,22 +1332,49 @@ def dashboard_findings(
     severity: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
     scan_type: Optional[str] = Query(None),
+    owasp_category: Optional[str] = Query(None),
+    vuln_type: Optional[str] = Query(None),
     repo_id: Optional[int] = Query(None),
+    search: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    """Dashboard findings with full server-side filtering and severity summary."""
+    from sqlalchemy import or_
     q = _fp_base_query(db)
-    if severity: q = q.filter(Finding.severity == severity.upper())
-    if status: q = q.filter(Finding.status == status.upper())
-    if scan_type: q = q.filter(Finding.scan_type == scan_type.upper())
-    if repo_id: q = q.filter(Finding.repo_id == repo_id)
+
+    # ── Filters ──────────────────────────────────────────────────────────────
+    if severity:
+        q = q.filter(Finding.severity == severity.upper())
+    if status:
+        q = q.filter(Finding.status == status.upper())
+    if scan_type:
+        q = q.filter(Finding.scan_type == scan_type.upper())
+    if owasp_category:
+        q = q.filter(Finding.owasp_category == owasp_category)
+    if vuln_type:
+        q = q.filter(Finding.vuln_type.ilike(f"%{vuln_type}%"))
+    if repo_id:
+        q = q.filter(Finding.repo_id == repo_id)
+    if search and search.strip():
+        s = f"%{search.strip().lower()}%"
+        q = q.filter(
+            or_(
+                Finding.file_path.ilike(s),
+                Finding.description.ilike(s),
+                Finding.vuln_type.ilike(s),
+                Finding.owasp_category.ilike(s),
+            )
+        )
 
     all_findings = q.order_by(Finding.last_seen.desc()).all()
     unique_findings = _deduplicate_findings(all_findings)
 
-    sev_counts = {}
+    # ── Severity summary (always unfiltered by severity for correct counts) ──
     base_q = _fp_base_query(db)
-    if repo_id: base_q = base_q.filter(Finding.repo_id == repo_id)
+    if repo_id:
+        base_q = base_q.filter(Finding.repo_id == repo_id)
+    sev_counts = {}
     for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]:
         sev_counts[sev] = base_q.filter(Finding.severity == sev).count()
 
@@ -1423,6 +1529,29 @@ def _persist_scan_findings(
         existing_map[key] = ef
 
     seen_keys = set()
+
+    def _capture_context(raw_file_path: str, line_num: int, stored_ctx: str) -> str:
+        """Read ±10 lines of source context while temp dir is still alive.
+        Falls back to stored_ctx if file can't be read."""
+        if stored_ctx and stored_ctx.strip() and len(stored_ctx.strip().splitlines()) >= 3:
+            return stored_ctx  # already have good context
+        if not raw_file_path or not line_num:
+            return stored_ctx or ""
+        try:
+            p = Path(raw_file_path)
+            if not p.exists() or not p.is_file():
+                return stored_ctx or ""
+            content = p.read_text(encoding="utf-8", errors="ignore")
+            lines = content.splitlines()
+            idx = line_num - 1
+            if idx < 0 or idx >= len(lines):
+                return stored_ctx or ""
+            start = max(0, idx - 10)
+            end = min(len(lines) - 1, idx + 10)
+            return "\n".join(lines[start:end + 1])
+        except Exception:
+            return stored_ctx or ""
+
     for f_data in findings_list:
         fp = _normalize_path(f_data.get("file_path", "") or "")
         ln = f_data.get("line_number", 0) or 0
@@ -1435,12 +1564,15 @@ def _persist_scan_findings(
             continue
         seen_keys.add(key)
 
-        # Update the file_path in f_data to the normalized version
+        # Store the original absolute path for context capture before normalization clears it
+        # Then update the file_path in f_data to the normalized version
+        if "_orig_file_path" not in f_data:
+            f_data["_orig_file_path"] = f_data.get("file_path", "")
         f_data["file_path"] = fp
 
         existing = existing_map.get(key)
         if existing:
-            # REDETECTED
+            # REDETECTED — update context_window if currently missing
             existing.last_seen = now
             existing.status = VulnStatus.OPEN
             existing.ml_confidence = f_data.get("ml_confidence") or existing.ml_confidence
@@ -1449,6 +1581,17 @@ def _persist_scan_findings(
             existing.ai_reasoning = f_data.get("ai_reasoning") or existing.ai_reasoning
             existing.severity = f_data.get("severity") or existing.severity
             existing.severity_score = f_data.get("severity_score") or existing.severity_score
+            # Refresh context_window if the re-detected scan has the file available
+            orig_fp = f_data.get("_orig_file_path") or f_data.get("file_path") or ""
+            new_ctx = _capture_context(
+                orig_fp, ln,
+                f_data.get("context_window") or existing.context_window or ""
+            )
+            if new_ctx.strip():
+                existing.context_window = new_ctx
+                if not existing.code_snippet or not existing.code_snippet.strip():
+                    snippet_lines = new_ctx.splitlines()
+                    existing.code_snippet = snippet_lines[10] if len(snippet_lines) > 10 else snippet_lines[0] if snippet_lines else existing.code_snippet
             event = VulnerabilityEvent(
                 finding_id=existing.id, event_type=EventType.REDETECTED,
                 notes=f"Scan #{scan.id}",
@@ -1494,13 +1637,25 @@ def _persist_scan_findings(
                 seen_keys.add(key)
                 continue
 
-            # NEW finding
+            # NEW finding — capture context from temp file while it's accessible
+            orig_fp = f_data.get("_orig_file_path") or f_data.get("file_path") or ""
+            raw_ctx = f_data.get("context_window") or ""
+            raw_snippet = f_data.get("code_snippet") or f_data.get("line_content") or ""
+            # If file path exists as absolute (pre-normalization), use it for context capture
+            orig_abs = _normalize_path.__closure__  # noqa — use the original abs path from raw f_data
+            # Try the raw (un-normalized) path first, then normalized
+            ctx = _capture_context(orig_fp, ln, raw_ctx)
+            # Also try the pre-normalized absolute path stored in _orig_file_path if injected
+            if (not ctx.strip() or len(ctx.strip().splitlines()) < 3):
+                pre_norm = f_data.get("_orig_file_path", "")
+                if pre_norm and pre_norm != orig_fp:
+                    ctx = _capture_context(pre_norm, ln, ctx)
             row = Finding(
                 repo_id=repo.id,
                 file_path=fp,
                 line_number=ln,
-                code_snippet=f_data.get("code_snippet") or f_data.get("line_content") or "",
-                context_window=f_data.get("context_window") or "",
+                code_snippet=raw_snippet or (ctx.splitlines()[min(10, len(ctx.splitlines())-1)] if ctx.strip() else ""),
+                context_window=ctx or raw_snippet or "",
                 vuln_type=vt,
                 description=f_data.get("description") or "",
                 owasp_category=f_data.get("owasp_category") or "",

@@ -1,10 +1,11 @@
-import { useState, useCallback, useEffect } from 'react'
+import { useState, useCallback, useEffect, useRef } from 'react'
 import { Routes, Route, Navigate } from 'react-router-dom'
 import './App.css'
 import { Sidebar } from './components/Sidebar'
 import { ViolationsPanel } from './components/ViolationsPanel'
 import { SummaryCards } from './components/SummaryCards'
 import { AnalyticsPanel } from './components/AnalyticsPanel'
+import { FilterBar } from './components/FilterBar'
 import { LoginPage } from './components/LoginPage'
 import { MemberManagement } from './components/MemberManagement'
 import { SettingsPage } from './components/SettingsPage'
@@ -14,98 +15,92 @@ import { AnalyticsPage } from './components/AnalyticsPage'
 import { useAuth } from './components/AuthContext'
 import { runScan, getApiBase, downloadPdfReport } from './api'
 
-/* Filter: exclude (1) FPs >60% AI confidence, (2) unverified low-ML findings, (3) FIXED/IGNORED statuses */
+/* Filter: exclude FPs >60% AI confidence, unverified low-ML, FIXED/IGNORED */
 function filterFalsePositives(findings) {
   return findings.filter(f => {
-    // Exclude FIXED and IGNORED — only show OPEN findings
     if (f.status === 'FIXED' || f.status === 'IGNORED') return false
-    // Exclude AI-confirmed false positives
-    if (f.ai_verdict === 'FALSE_POSITIVE' && f.ai_confidence != null && f.ai_confidence > 0.60) {
-      return false
-    }
-    // Exclude unverified findings with low ML confidence
-    if (!f.ai_verdict && f.ml_confidence != null && f.ml_confidence < 0.40) {
-      return false
-    }
+    if (f.ai_verdict === 'FALSE_POSITIVE' && f.ai_confidence != null && f.ai_confidence > 0.60) return false
+    if (!f.ai_verdict && f.ml_confidence != null && f.ml_confidence < 0.40) return false
     return true
   })
 }
 
+/* Build query string from active filter state */
+function buildFilterQuery(filters) {
+  const params = new URLSearchParams()
+  params.set('limit', '500')
+  if (filters.severity && filters.severity !== 'ALL') params.set('severity', filters.severity)
+  if (filters.owasp && filters.owasp !== 'ALL') params.set('owasp_category', filters.owasp)
+  if (filters.scan_type && filters.scan_type !== 'ALL') params.set('scan_type', filters.scan_type)
+  if (filters.repo_id && filters.repo_id !== 'ALL') params.set('repo_id', String(filters.repo_id))
+  if (filters.search && filters.search.trim()) params.set('search', filters.search.trim())
+  return params.toString()
+}
+
+/* ─── Dashboard ─── */
 function Dashboard() {
   const { user, token } = useAuth()
   const [findings, setFindings] = useState([])
   const [severitySummary, setSeveritySummary] = useState(null)
   const [stats, setStats] = useState(null)
   const [loading, setLoading] = useState(false)
+  const [filterLoading, setFilterLoading] = useState(false)
   const [error, setError] = useState(null)
-  const [filters, setFilters] = useState({ severity: 'ALL', owasp: 'ALL', search: '' })
+  const [filters, setFilters] = useState({
+    severity: 'ALL', owasp: 'ALL', scan_type: 'ALL', repo_id: 'ALL', search: '',
+  })
   const [apiConnected, setApiConnected] = useState(null)
   const [categorized, setCategorized] = useState({})
   const [exporting, setExporting] = useState(false)
+  const abortRef = useRef(null)
 
-
-  // Check API health
+  // Check API health once
   useEffect(() => {
     fetch(`${getApiBase()}/health`)
-      .then((r) => (r.ok ? setApiConnected(true) : setApiConnected(false)))
+      .then(r => r.ok ? setApiConnected(true) : setApiConnected(false))
       .catch(() => setApiConnected(false))
   }, [])
 
-  // Load existing findings from database on mount
+  // Fetch findings + stats whenever filters or token change
   useEffect(() => {
     if (!token) return
-    const headers = { Authorization: `Bearer ${token}` }
+    if (abortRef.current) abortRef.current.abort()
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
+
+    setFilterLoading(true)
+    const qs = buildFilterQuery(filters)
     const base = getApiBase()
-
-    // Fetch all stored findings (limit 200 for fast initial load; full counts come from severity_summary)
-    fetch(`${base}/dashboard/findings?limit=200`, { headers })
-      .then((r) => (r.ok ? r.json() : Promise.reject()))
-      .then((data) => {
-        const raw = data.findings || []
-        setFindings(filterFalsePositives(raw))
-        if (data.severity_summary) setSeveritySummary(data.severity_summary)
-      })
-      .catch(() => {})
-
-    // Fetch stats
-    fetch(`${base}/stats`, { headers })
-      .then((r) => (r.ok ? r.json() : Promise.reject()))
-      .then((data) => {
-        setStats(data)
-        // stats also has by_severity — use it as fallback
-        if (!severitySummary && data.by_severity) setSeveritySummary(data.by_severity)
-      })
-      .catch(() => {})
-  }, [token])
-
-
-
-  const refreshDashboard = useCallback(() => {
-    if (!token) return
     const headers = { Authorization: `Bearer ${token}` }
-    const base = getApiBase()
-    fetch(`${base}/dashboard/findings?limit=200`, { headers })
-      .then(r => r.ok ? r.json() : Promise.reject())
-      .then(data => {
+
+    Promise.all([
+      fetch(`${base}/dashboard/findings?${qs}`, { headers, signal: ctrl.signal }),
+      fetch(`${base}/stats`, { headers, signal: ctrl.signal }),
+    ])
+      .then(async ([r1, r2]) => {
+        const data = r1.ok ? await r1.json() : {}
+        const statsData = r2.ok ? await r2.json() : null
         setFindings(filterFalsePositives(data.findings || []))
         if (data.severity_summary) setSeveritySummary(data.severity_summary)
+        if (statsData) {
+          setStats(statsData)
+          if (!data.severity_summary && statsData.by_severity) setSeveritySummary(statsData.by_severity)
+        }
       })
-      .catch(() => {})
-    fetch(`${base}/stats`, { headers })
-      .then(r => r.ok ? r.json() : Promise.reject())
-      .then(data => {
-        setStats(data)
-        if (data.by_severity) setSeveritySummary(data.by_severity)
-      })
-      .catch(() => {})
-  }, [token])
+      .catch(err => { if (err.name !== 'AbortError') console.error(err) })
+      .finally(() => setFilterLoading(false))
+  }, [token, filters])
+
+  const refreshDashboard = useCallback(() => {
+    // mutate filters object identity → triggers the effect above
+    setFilters(f => ({ ...f }))
+  }, [])
 
   const handleScan = useCallback(async (options) => {
     setLoading(true)
     setError(null)
     try {
       await runScan(undefined, options, token)
-      // Re-fetch ALL findings from DB (not just this scan's results)
       refreshDashboard()
     } catch (err) {
       setError(err.message || 'Scan failed')
@@ -126,18 +121,6 @@ function Dashboard() {
     }
   }, [findings, stats, categorized])
 
-  const filteredFindings = findings.filter((f) => {
-    const sev = (f.severity || '').toUpperCase()
-    const owasp = (f.owasp_category || '').toUpperCase()
-    const file = (f.file_path || '').toLowerCase()
-    const desc = (f.description || '').toLowerCase()
-    const search = (filters.search || '').trim().toLowerCase()
-    if (filters.severity !== 'ALL' && sev !== filters.severity) return false
-    if (filters.owasp !== 'ALL' && owasp !== filters.owasp) return false
-    if (search && !file.includes(search) && !desc.includes(search)) return false
-    return true
-  })
-
   return (
     <>
       {apiConnected === false && (
@@ -157,8 +140,13 @@ function Dashboard() {
             <span className={`user-role role-${(user?.role || '').toLowerCase()}`}>{user?.role}</span>
           </div>
           {stats && (
-            <button type="button" className="export-button" onClick={handleExportPdf} disabled={!findings.length || exporting}>
-              {exporting ? 'Exporting...' : 'Export PDF'}
+            <button
+              type="button"
+              className="export-button"
+              onClick={handleExportPdf}
+              disabled={!findings.length || exporting}
+            >
+              {exporting ? 'Exporting…' : 'Export PDF'}
             </button>
           )}
         </div>
@@ -178,14 +166,22 @@ function Dashboard() {
 
       <AnalyticsPanel findings={findings} onScan={handleScan} loading={loading} />
 
-      <ViolationsPanel findings={filteredFindings} onScan={handleScan} loading={loading} />
+      {/* Filter Bar */}
+      <FilterBar
+        filters={filters}
+        onChange={setFilters}
+        resultCount={findings.length}
+        loading={filterLoading}
+      />
+
+      <ViolationsPanel findings={findings} onScan={handleScan} loading={loading || filterLoading} />
     </>
   )
 }
 
 /* ─── App Shell ─── */
 function App() {
-  const { user, loading, logout } = useAuth()
+  const { user, loading } = useAuth()
 
   if (loading) {
     return (
@@ -200,16 +196,10 @@ function App() {
     return <div className="app"><LoginPage /></div>
   }
 
-  // Logged-in users hitting '/' should go straight to the dashboard
-  // We inject this redirect into the Routes below
-
   return (
     <div className="app">
       <Routes>
-        {/* Root redirect for authenticated users */}
         <Route path="/" element={<Navigate to="/dashboard" replace />} />
-
-        {/* All inner pages — sidebar + main content */}
         <Route
           path="/*"
           element={
@@ -223,7 +213,6 @@ function App() {
                   <Route path="analytics" element={<AnalyticsPage />} />
                   <Route path="settings" element={<SettingsPage />} />
                   <Route path="admin/members" element={user?.role === 'ADMIN' ? <MemberManagement /> : <Navigate to="/" />} />
-                  {/* Fallback: redirect unknown inner routes to dashboard */}
                   <Route path="*" element={<Navigate to="dashboard" replace />} />
                 </Routes>
               </main>
