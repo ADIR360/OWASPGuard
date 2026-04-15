@@ -6,6 +6,7 @@ Usage: python run_project.py
 import os
 import sys
 import time
+import shutil
 import webbrowser
 import subprocess
 from pathlib import Path
@@ -46,28 +47,61 @@ def kill_port(port: int) -> bool:
         return False
 
 
+def _find_npm() -> str:
+    """Find npm binary across common install locations on macOS/Linux."""
+    # Try PATH first
+    npm_in_path = shutil.which("npm")
+    if npm_in_path:
+        return npm_in_path
+    # Homebrew + common Node install locations
+    candidates = [
+        "/opt/homebrew/bin/npm",
+        "/usr/local/bin/npm",
+        "/opt/homebrew/lib/node_modules/npm/bin/npm",
+        "/usr/local/lib/node_modules/npm/bin/npm",
+        str(Path.home() / ".nvm" / "versions" / "node"),  # checked below
+    ]
+    for c in candidates:
+        if Path(c).is_file():
+            return c
+    # Check nvm installs
+    nvm_base = Path.home() / ".nvm" / "versions" / "node"
+    if nvm_base.exists():
+        for node_dir in sorted(nvm_base.iterdir(), reverse=True):
+            npm_bin = node_dir / "bin" / "npm"
+            if npm_bin.is_file():
+                return str(npm_bin)
+    return "npm"  # fallback — will raise FileNotFoundError if missing
+
+
 def build_frontend() -> bool:
-    """Build React frontend if dist missing or stale. Returns True on success."""
+    """Always rebuild React frontend to pick up latest source changes."""
     if not (FRONTEND / "package.json").exists():
+        log("No package.json found — skipping frontend build.")
         return True
-    need_build = not DIST.exists() or not (DIST / "index.html").exists()
-    if not need_build:
-        return True
-    log("Building frontend...")
+    npm = _find_npm()
+    log(f"Building frontend using {npm} (always rebuilding to pick up latest changes)...")
+
+    # Extend PATH so npm can locate node (needed when run via Python subprocess)
+    env = os.environ.copy()
+    extra_paths = ["/opt/homebrew/bin", "/usr/local/bin", str(Path(npm).parent)]
+    env["PATH"] = os.pathsep.join(extra_paths) + os.pathsep + env.get("PATH", "")
+
     try:
-        subprocess.run(
-            ["npm", "run", "build"],
+        result = subprocess.run(
+            [npm, "run", "build"],
             cwd=FRONTEND,
-            check=True,
             capture_output=True,
+            text=True,
+            env=env,
         )
-        log("Frontend built.")
+        if result.returncode != 0:
+            err(f"Frontend build failed:\n{result.stderr[-2000:]}")
+            return False
+        log("Frontend built successfully.")
         return True
-    except subprocess.CalledProcessError as e:
-        err(f"Frontend build failed: {e}")
-        return False
     except FileNotFoundError:
-        err("npm not found. Install Node.js or skip frontend build.")
+        err(f"npm not found at '{npm}'. Install Node.js or run: brew install node")
         return True  # Still try to run backend
 
 

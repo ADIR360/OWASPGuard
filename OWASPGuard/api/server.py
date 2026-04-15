@@ -24,7 +24,7 @@ import sys
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Header, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -1062,6 +1062,121 @@ def get_exploit_analysis(
     }
 
 
+# ───────────────────────────── DEEP CONTEXT ENGINE ──────────────────────────
+
+@app.get("/api/vulnerabilities/{vuln_id}/deep-analyze")
+async def deep_analyze_stream(
+    vuln_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Stream deep-context exploitability analysis via Server-Sent Events.
+
+    Each SSE event is a JSON step object produced by DeepContextEngine.analyze().
+    The engine runs in a background thread so long LLM calls (Ollama) do not
+    block and steps are flushed to the client in real time.
+    """
+    finding = db.query(Finding).filter(Finding.id == vuln_id).first()
+    if not finding:
+        raise HTTPException(status_code=404, detail="Vulnerability not found")
+
+    finding_dict = _finding_to_dict(finding)
+
+    # ── Resolve project root ─────────────────────────────────────────────────
+    # Priority:
+    #   1. Walk up from the finding's absolute file_path (fastest, works for local scans)
+    #   2. Use the last scan's scan_path for this repo (local scans stay valid)
+    #   3. Give up (engine will do LLM-only verdict)
+    project_root: Optional[str] = None
+
+    # 1. Walk up from file_path
+    fp = finding.file_path or ""
+    if fp:
+        p = Path(fp)
+        # Try up to 4 levels; prefer directories that contain a .git or src/ marker
+        ancestors = [p.parent, p.parent.parent, p.parent.parent.parent,
+                     p.parent.parent.parent.parent]
+        for parent in ancestors:
+            if parent.exists() and parent.is_dir():
+                # Prefer git-root
+                if (parent / ".git").exists():
+                    project_root = str(parent)
+                    break
+                # Accept any existing dir as fallback (set later if nothing better)
+                if project_root is None:
+                    project_root = str(parent)
+
+    # 2. Last local scan for this repo
+    if not project_root or not Path(project_root).exists():
+        try:
+            last_scan = (
+                db.query(Scan)
+                .filter(Scan.repo_id == finding.repo_id)
+                .order_by(Scan.started_at.desc())
+                .first()
+            )
+            if last_scan and last_scan.scan_path:
+                sp = Path(last_scan.scan_path)
+                if sp.exists() and sp.is_dir():
+                    project_root = str(sp)
+                    log.info("[DeepAnalyze] Using scan_path as project root: %s", project_root)
+        except Exception:
+            pass
+
+    log.info("[DeepAnalyze] vuln=%d project_root=%s", vuln_id, project_root)
+
+    # ── Async streaming generator ────────────────────────────────────────────
+    import asyncio, queue as _queue, threading
+
+    SENTINEL = object()
+
+    async def _stream():
+        q: _queue.Queue = _queue.Queue()
+
+        def _run_engine():
+            """Run the synchronous engine in a background thread."""
+            try:
+                from core.deep_context_engine import DeepContextEngine
+                engine = DeepContextEngine()
+                for step in engine.analyze(finding_dict, project_root=project_root):
+                    q.put(step)
+            except Exception as exc:
+                log.exception("[DeepAnalyze] Engine error for finding %d", vuln_id)
+                q.put({
+                    "type": "error", "target": "", "content": "",
+                    "summary": f"Engine error: {exc}",
+                    "stats": {"files": 0, "searches": 0},
+                })
+            finally:
+                q.put(SENTINEL)
+
+        thread = threading.Thread(target=_run_engine, daemon=True)
+        thread.start()
+
+        loop = asyncio.get_event_loop()
+
+        while True:
+            # Poll the queue without blocking the event loop
+            try:
+                item = await loop.run_in_executor(None, lambda: q.get(timeout=60))
+            except Exception:
+                break
+            if item is SENTINEL:
+                yield 'data: {"type": "done"}\n\n'
+                break
+            payload = json.dumps(_make_json_safe(item))
+            yield f"data: {payload}\n\n"
+
+    return StreamingResponse(
+        _stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control":     "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
 # ============================= DASHBOARD FINDINGS ===========================
 
 def _deduplicate_findings(findings: list):
@@ -1648,7 +1763,7 @@ def get_vulnerability(
         .order_by(VulnerabilityEvent.timestamp)
         .all()
     )
-    d = _finding_to_dict(f)
+    d = _enrich_single(_finding_to_dict(f))
     d["events"] = [
         {
             "id": e.id,
@@ -1919,14 +2034,116 @@ def _normalize_vuln_type_global(vt):
     return vt
 
 
+# ─── Live context enrichment ─────────────────────────────────────────────────
+
+_CONTEXT_LINES = 8   # lines before and after the vulnerable line
+
+# Directories to try when resolving a relative file_path.
+# Populated lazily so import-time penalties are avoided.
+_BASE_DIRS: list[Path] | None = None
+
+
+def _get_base_dirs() -> list[Path]:
+    """Return a priority-ordered list of directories to use as bases for
+    resolving relative file paths stored in the database."""
+    global _BASE_DIRS
+    if _BASE_DIRS is not None:
+        return _BASE_DIRS
+
+    import os
+    cwd = Path(os.getcwd())          # wherever `uvicorn` was launched from
+    server_dir = Path(__file__).parent.parent   # OWASPGuard/
+    project_dir = server_dir.parent             # Desktop/Major 2/OWASPGuard/
+
+    # Deduplicate while preserving order
+    seen, bases = set(), []
+    for d in [cwd, server_dir, project_dir, project_dir.parent]:
+        if str(d) not in seen:
+            seen.add(str(d))
+            bases.append(d)
+    _BASE_DIRS = bases
+    return _BASE_DIRS
+
+
+def _resolve_file_path(file_path: str) -> Path | None:
+    """
+    Resolve `file_path` to an existing Path.
+    FAST: only tries absolute path then known base dirs — NO rglob.
+    """
+    if not file_path:
+        return None
+    p = Path(file_path)
+    if p.exists():
+        return p
+    for base in _get_base_dirs():
+        try:
+            candidate = base / file_path
+            if candidate.exists():
+                return candidate
+        except Exception:
+            pass
+
+    # 3. Resolve `venv311/...` style paths — look for matching venv dirs
+    parts = Path(file_path).parts
+    if parts:
+        filename = parts[-1]
+        # Try every base dir's subdirs named like 'venv*', 'site-packages', etc.
+        for base in _get_base_dirs():
+            try:
+                for match in base.rglob(file_path):
+                    if match.is_file():
+                        return match
+            except Exception:
+                pass
+
+    return None
+
+
+def _count_real_lines(text: str) -> int:
+    """Return the number of non-blank, non-marker lines in a context string."""
+    import re as _re
+    stripped = _re.sub(r'^(>>>[> ]*|>[> ]*)', '', text, flags=_re.MULTILINE)
+    return sum(1 for l in stripped.splitlines() if l.strip())
+
+
+def _enrich_context_window(file_path: str, line_number: int) -> str:
+    """
+    Read the source file from disk and return ±_CONTEXT_LINES lines around
+    `line_number`.  Returns empty string if the file cannot be found.
+    """
+    if not file_path or not line_number:
+        return ""
+    try:
+        p = _resolve_file_path(file_path)
+        if p is None:
+            return ""
+        content = p.read_text(encoding="utf-8", errors="ignore")
+        lines   = content.splitlines()
+        n       = len(lines)
+        idx     = line_number - 1
+        if idx < 0 or idx >= n:
+            return ""
+        start = max(0, idx - _CONTEXT_LINES)
+        end   = min(n - 1, idx + _CONTEXT_LINES)
+        return "\n".join(lines[start : end + 1])
+    except Exception:
+        return ""
+
+
 def _finding_to_dict(f: Finding) -> dict:
+    """
+    Fast serializer — returns raw DB values as-is.
+    Live file enrichment is intentionally NOT done here because this function
+    is called for every finding in bulk queries (dashboard, lists, etc.).
+    Use _enrich_single(finding_dict) to add live context for a single finding.
+    """
     return {
         "id": f.id,
         "repo_id": f.repo_id,
         "file_path": f.file_path,
         "line_number": f.line_number,
         "code_snippet": f.code_snippet,
-        "context_window": f.context_window,
+        "context_window": f.context_window or f.code_snippet or "",
         "vuln_type": f.vuln_type,
         "description": f.description,
         "owasp_category": f.owasp_category,
@@ -1956,6 +2173,69 @@ def _finding_to_dict(f: Finding) -> dict:
         "ignored_by": f.ignored_by,
         "ignored_at": f.ignored_at.isoformat() if f.ignored_at else None,
     }
+
+
+def _enrich_single(d: dict) -> dict:
+    """
+    Enrich a single finding dict with live file context.
+    Called ONLY for the single-finding detail endpoint — never in bulk queries.
+    """
+    cw = d.get("context_window") or ""
+    needs_enrich = not cw.strip() or _count_real_lines(cw) < 3
+    if needs_enrich and d.get("file_path") and d.get("line_number"):
+        live = _enrich_context_window(d["file_path"], d["line_number"])
+        if live.strip():
+            d = dict(d)   # shallow copy so we don't mutate the original
+            d["context_window"] = live
+    if not d.get("context_window"):
+        d = dict(d)
+        d["context_window"] = d.get("code_snippet") or ""
+    return d
+
+
+# ── On-demand file context endpoint ───────────────────────────────────────────
+
+@app.get("/api/files/context")
+def get_file_context(
+    file_path: str = Query(..., description="Absolute or relative path to the source file"),
+    line: int      = Query(..., description="1-based vulnerable line number"),
+    window: int    = Query(8,   description="Lines of context before and after", ge=1, le=50),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Return a context window of `window` lines around `line` from `file_path`.
+    Handles both absolute paths and paths relative to the project root.
+    """
+    p = _resolve_file_path(file_path)
+    if p is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"File not found: {file_path!r}. Tried {[str(b) for b in _get_base_dirs()]}"
+        )
+    try:
+        content = p.read_text(encoding="utf-8", errors="ignore")
+        lines   = content.splitlines()
+        n       = len(lines)
+        idx     = line - 1
+        if idx < 0 or idx >= n:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Line {line} out of range (file has {n} lines)"
+            )
+        start = max(0, idx - window)
+        end   = min(n - 1, idx + window)
+        return {
+            "file_path":   str(p),
+            "line_number": line,
+            "start_line":  start + 1,
+            "end_line":    end   + 1,
+            "total_lines": n,
+            "context":     "\n".join(lines[start : end + 1]),
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 # ============================= ANALYTICS / STATS ===========================

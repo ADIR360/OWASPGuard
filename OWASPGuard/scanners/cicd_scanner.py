@@ -94,14 +94,28 @@ class CICDScanner:
         except Exception:
             return ""
 
+    def _get_context_snippet(self, lines: list, line_number: int, context: int = 5) -> str:
+        """Return up to 2*context+1 lines centred on line_number (1-indexed)."""
+        if not lines or line_number < 1:
+            return ""
+        start = max(0, line_number - 1 - context)
+        end   = min(len(lines), line_number + context)
+        return "\n".join(lines[start:end])
+
     def _add_finding(self, file_path: str, line_number: int, vuln_type: str,
                      description: str, severity: str, line_content: str = "",
-                     recommendation: str = ""):
+                     recommendation: str = "", all_lines: list = None):
+        snippet = (
+            self._get_context_snippet(all_lines, line_number)
+            if all_lines
+            else line_content
+        )
         self.findings.append({
             "file_path": file_path,
             "line_number": line_number,
             "line_content": line_content,
-            "code_snippet": line_content,
+            "code_snippet": snippet,
+            "context_window": snippet,
             "vuln_type": vuln_type,
             "description": description,
             "severity": severity,
@@ -130,8 +144,7 @@ class CICDScanner:
                         self._add_finding(
                             file_str, i, "CI/CD Script Injection",
                             f"Untrusted context variable '{ctx}' used in 'run' step — attacker-controlled input may execute arbitrary commands",
-                            "CRITICAL", stripped,
-                            safe_rec
+                            "CRITICAL", stripped, safe_rec, all_lines=lines
                         )
 
             # Check for unpinned or risky actions
@@ -143,7 +156,8 @@ class CICDScanner:
                             file_str, i, "CI/CD Unpinned Action",
                             f"Action '{action_ref}' is not pinned to a specific SHA — supply chain attack risk",
                             "HIGH", stripped,
-                            "Pin actions to a full commit SHA: uses: owner/action@SHA256"
+                            "Pin actions to a full commit SHA: uses: owner/action@SHA256",
+                            all_lines=lines
                         )
 
             # Check for overly permissive permissions
@@ -152,7 +166,8 @@ class CICDScanner:
                     file_str, i, "CI/CD Excessive Permissions",
                     "Workflow uses 'write-all' permissions — grants excessive access to the GitHub token",
                     "HIGH", stripped,
-                    "Use least-privilege: specify only the exact permissions needed (e.g., contents: read)"
+                    "Use least-privilege: specify only the exact permissions needed (e.g., contents: read)",
+                    all_lines=lines
                 )
 
             # Check for secrets in plain text
@@ -160,9 +175,9 @@ class CICDScanner:
                 if re.search(pattern, stripped, re.IGNORECASE):
                     self._add_finding(
                         file_str, i, "CI/CD Hardcoded Secret",
-                        desc,
-                        "CRITICAL", stripped,
-                        "Use GitHub Secrets: ${{ secrets.SECRET_NAME }}"
+                        desc, "CRITICAL", stripped,
+                        "Use GitHub Secrets: ${{ secrets.SECRET_NAME }}",
+                        all_lines=lines
                     )
 
             # Check for pull_request_target with checkout
@@ -174,7 +189,8 @@ class CICDScanner:
                         file_str, i, "CI/CD Privileged Workflow Risk",
                         "pull_request_target with checkout of PR code may expose secrets to untrusted code",
                         "CRITICAL", stripped,
-                        "Never checkout untrusted PR code in pull_request_target workflows"
+                        "Never checkout untrusted PR code in pull_request_target workflows",
+                        all_lines=lines
                     )
 
     def _scan_jenkinsfile(self, path: Path):
@@ -190,7 +206,8 @@ class CICDScanner:
             for pattern, desc in _CI_SECRET_PATTERNS:
                 if re.search(pattern, stripped, re.IGNORECASE):
                     self._add_finding(file_str, i, "CI/CD Hardcoded Secret", desc, "CRITICAL", stripped,
-                                      "Use Jenkins credentials binding: withCredentials([...])")
+                                      "Use Jenkins credentials binding: withCredentials([...])",
+                                      all_lines=lines)
 
             # Unsafe shell commands
             if re.search(r"sh\s+['\"].*\$\{.*\}", stripped):
@@ -198,7 +215,8 @@ class CICDScanner:
                     file_str, i, "CI/CD Shell Injection Risk",
                     "Shell command uses variable interpolation — potential command injection",
                     "HIGH", stripped,
-                    "Use parameterized commands or input validation"
+                    "Use parameterized commands or input validation",
+                    all_lines=lines
                 )
 
     def _scan_gitlab_ci(self, path: Path):
@@ -213,7 +231,8 @@ class CICDScanner:
             for pattern, desc in _CI_SECRET_PATTERNS:
                 if re.search(pattern, stripped, re.IGNORECASE):
                     self._add_finding(file_str, i, "CI/CD Hardcoded Secret", desc, "CRITICAL", stripped,
-                                      "Use GitLab CI/CD variables in Settings > CI/CD > Variables")
+                                      "Use GitLab CI/CD variables in Settings > CI/CD > Variables",
+                                      all_lines=lines)
 
     def _scan_circleci(self, path: Path):
         """Scan CircleCI configuration."""
@@ -227,4 +246,5 @@ class CICDScanner:
             for pattern, desc in _CI_SECRET_PATTERNS:
                 if re.search(pattern, stripped, re.IGNORECASE):
                     self._add_finding(file_str, i, "CI/CD Hardcoded Secret", desc, "CRITICAL", stripped,
-                                      "Use CircleCI environment variables or contexts")
+                                      "Use CircleCI environment variables or contexts",
+                                      all_lines=lines)

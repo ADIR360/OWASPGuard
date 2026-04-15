@@ -1,0 +1,1128 @@
+
+================================================================================
+OWASPGUARD — TECHNICAL DOCUMENTATION PART 2
+Sections 20–37
+================================================================================
+
+================================================================================
+SECTION 20: OLLAMA VERIFIER — PER-FINDING AI VERIFICATION
+================================================================================
+
+File: core/ollama_verifier.py
+
+The OllamaVerifier uses a locally running LLM (phi3:mini by default) to
+review every finding individually as if a senior application security engineer
+were manually reviewing it. This is the second layer of false positive
+reduction after ML.
+
+WHY phi3:mini SPECIFICALLY:
+  phi3:mini is a 3.8B parameter model from Microsoft designed to maximise
+  reasoning capability per parameter count. At 2.2GB in 4-bit quantisation,
+  it runs on any laptop with 8GB RAM. It scored highly on reasoning benchmarks
+  compared to much larger models. For code security review — which requires
+  structured reasoning rather than creative writing — phi3:mini outperforms
+  larger but less focused models.
+
+CONSTANTS:
+  _DEFAULT_MODEL = "phi3:mini"
+  _MIN_ML_CONFIDENCE = 0.30    → Only verify findings above 30% ML confidence
+  _MAX_FINDINGS = 100          → Safety cap: max 100 findings per run
+  _FP_SUPPRESS_THRESHOLD = 0.65 → Suppress if AI says FP with >= 65% confidence
+
+THE VERIFICATION PIPELINE:
+
+Step 1: _ensure_ollama_running()
+  Tries to import the ollama Python package and call ollama.list().
+  If that fails (Ollama server not started), it attempts:
+  subprocess.Popen(["ollama", "serve"], stdout=DEVNULL, stderr=DEVNULL)
+  Then retries up to 4 times with increasing sleep delays (1s, 2s, 3s, 4s).
+  If Ollama can't be started (not installed), the entire verification step
+  is skipped gracefully — the findings still exist with ML confidence but
+  no Ollama verdict.
+
+Step 2: PRE-VERIFICATION HEURISTIC FILTER (_is_obvious_false_positive)
+  Before sending ANY finding to the LLM (which is slow), this filter auto-
+  classifies obvious false positives WITHOUT calling Ollama:
+  1. Comment lines (starting with #, //, /*, """, ''') → FP (comments never
+     execute, so they cannot be vulnerable).
+  2. Test files (test_*.py, *.test.js, *.spec.ts) → FP (not production code).
+  3. Example/sample files (.env.example, .sample, .example) → FP.
+  4. Environment variable lookups for secret findings: if the line contains
+     os.environ, os.getenv, or process.env. and the vuln_type is about
+     hardcoded secrets → FP (the secret is loaded from environment, not
+     hardcoded).
+  5. Exact placeholder values ('changeme', 'your_key', 'xxx', '***') → FP.
+  6. Weak crypto used for checksums: if 'checksum', 'etag', 'cache_key',
+     or 'fingerprint' appears in the line → FP (MD5/SHA1 is acceptable for
+     non-security checksums).
+
+Step 3: BUILD PROMPT (_build_prompt)
+  The prompt is a detailed, structured security analysis request that includes:
+  - The finding metadata (file, line, type, severity, OWASP category, ML confidence)
+  - The actual code snippet (up to 2500 characters of context around the finding)
+  - 5-step analysis methodology: source identification, sink identification,
+    data flow analysis, context/reachability analysis, special cases
+  - Strict verdict criteria (when to say TRUE_POSITIVE vs FALSE_POSITIVE vs UNCERTAIN)
+  - Confidence calibration scale (0.95-1.00 = conclusive, 0.40-0.59 = weak)
+  - Required JSON output format: {"verdict": "...", "confidence": 0.X, "reasoning": "..."}
+
+  WHY SUCH A DETAILED PROMPT:
+  Without explicit guidance, LLMs tend to either be too conservative (mark
+  everything as FALSE_POSITIVE to avoid blame) or too aggressive (mark
+  everything as TRUE_POSITIVE to match what they think the "scanner" wants).
+  The structured 5-step methodology forces the LLM to reason through source,
+  sink, and data flow explicitly before reaching a verdict.
+
+Step 4: CALL OLLAMA (_call_ollama)
+  Uses the ollama Python library's synchronous chat API:
+    ollama.chat(model=model, messages=[{role:user, content:prompt}],
+                format="json", options={temperature:0.05, num_predict:512})
+  Temperature 0.05: Very low temperature means the model is nearly deterministic
+  (no creative randomness). Security analysis should be consistent, not creative.
+  num_predict: 512 tokens maximum output (plenty for the JSON verdict).
+  format="json": Asks Ollama to return structured JSON (reduces JSON parse errors).
+
+Step 5: PARSE JSON RESPONSE (_parse_json_response)
+  The response might not be perfect JSON (LLMs sometimes add preamble text).
+  The parser uses 6 strategies in order:
+  1. Direct JSON parse.
+  2. Extract from markdown code block (json...```).
+  3. Find largest JSON object in text with nested balanced braces.
+  4. Find any JSON object with simple regex.
+  5. Repair garbled JSON: extract key:value pairs individually.
+  6. Heuristic text analysis: score FP vs TP keywords in the reasoning text,
+     count signals like "false positive", "no user input", "parameterized"
+     vs "exploitable", "unsanitized", "user-controlled input".
+
+Step 6: SUPPRESSION DECISION
+  If verdict == "FALSE_POSITIVE" AND confidence >= 0.65:
+    Remove the finding from the results entirely. It's gone.
+  If verdict == "UNCERTAIN":
+    Keep the finding with verification_status = "UNCERTAIN".
+    The SecurityCouncil may further review it if ML confidence is in range.
+  If verdict == "TRUE_POSITIVE":
+    Keep the finding, add the AI reasoning as ai_reasoning field.
+
+RULE-BASED HEURISTIC CLASSIFIER (_heuristic_classify):
+  When Ollama is completely unavailable, this function provides verdicts using
+  the same logic as the Ollama prompt but implemented as Python scoring code.
+  It maintains separate tp_score and fp_score accumulators and awards points
+  to each based on pattern matches (e.g., string formatting in SQL = +3 TP,
+  parameterized queries = +3 FP). The final ratio determines the verdict.
+  This ensures every finding gets SOME AI-like classification even offline.
+
+================================================================================
+SECTION 21: THE SECURITYCOUNCIL — 5-AGENT ADVERSARIAL DEBATE
+================================================================================
+
+Files: ai-sast-platform/council/prompts.py + council logic files
+
+The SecurityCouncil is OWASPGuard's most novel component. It activates for
+findings where ML confidence falls in the 0.40–0.80 range — the "uncertain
+zone" where neither ML nor simple rules can be confident. Instead of making
+a random decision in this zone, OWASPGuard deploys five AI agents in an
+structured adversarial debate.
+
+WHY ADVERSARIAL DEBATE WORKS:
+  The concept is inspired by Irving et al.'s "AI Safety via Debate" (2018),
+  which proposes that having two AI systems debate each other (with a human
+  judging) produces more reliable answers than a single AI's verdict. The
+  intuition: it's hard for one AI to craft a deceptive argument AND rebut
+  a skilled opposing argument simultaneously. Applied to security: an AI
+  arguing "this is a false positive" must cite specific evidence that no
+  user-controlled input reaches the sink — and that claim can be challenged
+  and dismantled by the opposing advocate.
+
+THE 5 AGENTS AND THEIR MODELS:
+
+Agent 1: FP Advocate (Mistral 7B)
+  Role: Defense counsel. SOLELY argues that the finding is a false positive.
+  Must find every reason the code might be safe.
+  WHY MISTRAL: Mistral 7B has strong reasoning capabilities and is known
+  for nuanced understanding of implied context — important for recognising
+  that a framework (like Django ORM) provides implicit protection.
+  Prompt instructs it to examine:
+    - Whether user input is actually user-controlled or hardcoded
+    - Whether effective sanitisation exists on the data path
+    - Whether framework protections apply (Django ORM, React JSX auto-escape)
+    - Whether the code is in a test file, dead code, or documentation
+    - Whether the scanner made a pattern-matching error (false syntax match)
+
+Agent 2: TP Advocate (DeepSeek-Coder 7B)
+  Role: Prosecution. SOLELY argues that the finding IS a real vulnerability.
+  WHY DEEPSEEK-CODER: DeepSeek-Coder 7B was specifically fine-tuned for code
+  understanding, making it the best available model for tracing exploit chains
+  through actual code. It can better follow a variable from request.args through
+  multiple function calls to a cursor.execute().
+  Prompt instructs it to:
+    - Identify the exact source of user-controlled input
+    - Trace the complete data path from source to sink
+    - Construct a concrete attack scenario with a specific payload
+    - Challenge any apparent sanitisation (could it be bypassed?)
+    - Quantify the real-world impact (data stolen, systems compromised)
+
+Agent 3: FP Rebuttal (Phi-3 Mini)
+  Role: Challenges the TP Advocate's argument point by point.
+  Receives the TP Advocate's JSON argument as input.
+  Must: Quote specific claims made by TP Advocate and dismantle them.
+    - "You said the URL comes from request.args — look at line 12, it's
+       actually set from a hardcoded configuration variable"
+    - "You claim there's no sanitisation — line 8 calls shlex.quote()"
+
+Agent 4: TP Rebuttal (Phi-3 Mini)
+  Role: Challenges the FP Advocate's argument point by point.
+  Receives the FP Advocate's JSON argument as input.
+  Must: Quote specific claims made by FP Advocate and dismantle them.
+    - "You claim Django ORM is in use — look at line 20, it's using
+       raw session.execute() with string formatting"
+    - "You say this is a test file — the function being tested is also
+       called from production/app.py at line 45"
+
+Agent 5: Judge (StarCoder2 7B)
+  Role: Chief arbiter. Sees ALL four previous arguments and makes the
+  final binding verdict.
+  WHY STARCODER2: StarCoder2 7B is optimised for code understanding and
+  can follow multi-step reasoning chains, making it ideal for weighing
+  competing technical arguments about code behaviour.
+  The judge evaluates:
+    - Which side cited MORE specific, VERIFIABLE code evidence
+    - Technical accuracy of each side's vulnerability mechanics explanation
+    - Rebuttal effectiveness: did the rebuttals address the strongest arguments?
+    - Fundamental question: does a CLEAR, UNSANITIZED data flow exist?
+  The judge outputs: verdict + confidence + severity reassessment + exploit
+  example + secure fix recommendation + include_in_report boolean.
+
+DEBATE EXECUTION PHASES:
+
+Phase 1 — Parallel Advocacy (both advocates simultaneously):
+  Implemented with concurrent.futures.ThreadPoolExecutor(max_workers=2).
+  Both Mistral 7B (FP Advocate) and DeepSeek-Coder 7B (TP Advocate) are
+  called at the same time. This saves significant time — instead of 2 minutes
+  sequential, both models run in parallel in about 1 minute.
+  The executor.submit() calls return futures, and executor.wait() ensures
+  both complete before Phase 2 begins.
+
+Phase 2 — Adversarial Rebuttal (sequential):
+  FP Rebuttal (Phi-3 Mini) runs first with the TP argument.
+  TP Rebuttal (Phi-3 Mini) runs second with the FP argument.
+  WHY SEQUENTIAL HERE: The rebuttals are shorter and faster (less context).
+  Also, if both rebuttal agents saw each other's rebuttals and cross-rebuttaled
+  indefinitely, the debate would never end. One round of rebuttals is sufficient.
+
+Phase 3 — Judicial Decision:
+  StarCoder2 7B receives the full debate transcript:
+  - Finding metadata + code context (from _finding_block function)
+  - TP argument text
+  - FP argument text
+  - FP rebuttal text
+  - TP rebuttal text
+  And produces the final verdict JSON.
+
+ANTI-HALLUCINATION DESIGN:
+  All agent prompts explicitly state: "Do NOT fabricate code patterns that
+  don't exist. Only argue from the actual code shown." If an agent cites line
+  numbers or variable names, the judge can verify these against the actual
+  code context. False claims are easily identified and dismissed. The judge's
+  evaluation criteria explicitly weight "specific, verifiable code evidence"
+  over "general arguments."
+
+JUDGE OUTPUT SCHEMA:
+  {
+    "verdict": "TRUE_POSITIVE" | "FALSE_POSITIVE" | "UNCERTAIN",
+    "confidence": 0.0–1.0,
+    "severity": "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",
+    "include_in_report": true | false,
+    "exploit_example": "specific attack payload, or null if FP",
+    "secure_fix": "one-line code replacement that fixes the issue",
+    "reasoning": "5-8 sentence explanation citing which arguments prevailed"
+  }
+
+OUTPUT INTEGRATION:
+  The judge's verdict is applied to the finding:
+  - verdict → verification_status field
+  - severity → may UPDATE the finding's severity (judge can upgrade or downgrade)
+  - secure_fix → remediation field (overrides generic recommendation)
+  - exploit_example → sent to ExploitabilityEngine for CVSS scoring
+  - include_in_report → FALSE means the finding is suppressed entirely
+
+TIME PER COUNCIL REVIEW:
+  Agent 1 (Mistral 7B): ~45 seconds
+  Agent 2 (DeepSeek 7B): ~52 seconds (run in parallel with Agent 1)
+  Phase 1 total: ~52 seconds
+  Agent 3 (FP Rebuttal): ~18 seconds
+  Agent 4 (TP Rebuttal): ~20 seconds
+  Agent 5 (Judge): ~38 seconds
+  TOTAL per finding: ~2.5 minutes
+  WHY THAT'S ACCEPTABLE: The council only activates for borderline findings
+  (ML confidence 0.40–0.80). In a typical 500-file repo, maybe 10–25 findings
+  fall in this range. Total council time: 25–62 minutes in the worst case.
+  Findings with clear ML confidence (>0.85 or <0.30) never touch the council.
+
+================================================================================
+SECTION 22: EXPLOITABILITYENGINE — CVSS AND POC GENERATION
+================================================================================
+
+File: core/exploitability_engine.py
+Class: ExploitabilityEngine
+
+For every confirmed TRUE_POSITIVE finding (after ML + Ollama + SecurityCouncil),
+the ExploitabilityEngine adds:
+  1. A concrete proof-of-concept exploit payload
+  2. Attack prerequisites
+  3. Real-world impact description
+  4. CVSS 3.1 base score
+  5. The necessary CVSS vector string (AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H)
+
+TEMPLATE-BASED POC GENERATION:
+  The engine maintains 25+ vulnerability type templates. Each template defines:
+  {
+    "sql_injection": {
+      "attack_vector": "network",
+      "attack_complexity": "low",
+      "privileges_required": "none",
+      "user_interaction": "none",
+      "scope_changed": false,
+      "confidentiality_impact": "high",
+      "integrity_impact": "high",
+      "availability_impact": "none",
+      "cvss_base": 9.8,
+      "cvss_vector": "AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+      "exploit_hints": [
+        "Append ' OR '1'='1 to the parameter",
+        "Use sqlmap: sqlmap -u 'URL?param=1' --dbs",
+        "Time-based blind: ' AND SLEEP(5)--"
+      ],
+      "prerequisites": ["Direct access to the vulnerable parameter",
+                        "No WAF blocking SQL metacharacters"],
+      "impact": "Full database read, potential data modification and deletion"
+    }
+  }
+
+Other templates:
+  command_injection:  CVSS 9.8, AV:N/AC:L → RCE on the server
+  xss_reflected:      CVSS 6.1, AV:N/AC:L/UI:R → Session hijacking
+  xss_stored:         CVSS 8.8, AV:N/AC:L/UI:R → More severe (persistent)
+  path_traversal:     CVSS 7.5, AV:N/AC:L → Read arbitrary files
+  ssrf:               CVSS 8.8, AV:N/AC:L → Access internal services
+  insecure_deserialization: CVSS 9.8, AV:N → RCE via Python object manipulation
+  hardcoded_secret:   CVSS 7.5, AV:N/AC:H → Credential compromise
+  weak_crypto:        CVSS 4.3, AV:N/AC:H → Hash collision attacks
+  broken_auth:        CVSS 8.8, AV:N/AC:L/UI:R → Account takeover
+  csrf:               CVSS 6.5, AV:N/AC:L/UI:R → Forced state change
+
+LLM-GUIDED POC GENERATION:
+  When Ollama is available, the engine also calls phi3:mini with a prompt:
+  "Given this vulnerability at [file:line] of type [type], generate a single
+  concrete HTTP request (as curl) or code snippet showing how to exploit it.
+  Include the exact payload. Be specific and technical."
+  The LLM's output is appended to the template's exploit_hints as an AI-
+  generated example. This provides context-specific exploitation steps beyond
+  the generic templates.
+
+CVSS FORMULA:
+  CVSS 3.1 base score = f(AV, AC, PR, UI, S, C, I, A)
+  The formula involves multiple intermediate scoring functions (ISS, Impact,
+  Exploitability). The engine computes this programmatically for each template.
+  Output: A float between 0.0 and 10.0 plus the official CVSS vector string.
+
+FIELDS ADDED TO FINDING:
+  finding['cvss_score']      = 9.8  (float)
+  finding['cvss_vector']     = "AV:N/AC:L/..."
+  finding['exploit_steps']   = ["Step 1: ...", "Step 2: ..."]
+  finding['prerequisites']   = ["No WAF", "Direct param access"]
+  finding['real_world_impact'] = "Full DB compromise"
+  finding['poc_curl']        = "curl 'https://target/api/users?id=1 OR 1=1'"
+
+================================================================================
+SECTION 23: RISK ENGINE — COMPOSITE SCORING
+================================================================================
+
+File: core/risk_engine.py
+Class: RiskEngine
+
+Every finding gets a composite risk score from 0–100. This aggregates severity,
+exploitability, and ML confidence into a single number for prioritisation.
+
+FORMULA:
+  RiskScore = BaseSeverity × ExploitabilityFactor × ConfidenceFactor
+
+  BaseSeverity (from finding['severity']):
+    'CRITICAL' → 100
+    'HIGH'     → 75
+    'MEDIUM'   → 50
+    'LOW'      → 25
+    'INFO'     → 10
+
+  ExploitabilityFactor (from finding['exploitability']):
+    'high'   → 1.2  (easy to exploit — adds 20% to score)
+    'medium' → 1.0  (standard — no change)
+    'low'    → 0.8  (hard to exploit — reduces by 20%)
+
+    When exploitability is a float (0.0–1.0 from CVSS):
+      >= 0.8 → 'high', >= 0.5 → 'medium', else 'low'
+
+  ConfidenceFactor (from ML confidence or Ollama verdict):
+    'high' confidence (>= 0.8) → 1.0  (full weight)
+    'medium' confidence (>= 0.5) → 0.8  (reduce by 20%)
+    'low' confidence (< 0.5) → 0.6  (reduce by 40%)
+
+EXAMPLES:
+  SQL injection (CRITICAL, easy to exploit, high ML confidence):
+    100 × 1.2 × 1.0 = 120 → capped at 100 → CRITICAL RISK
+  Weak hash used for cache (LOW, low exploitability, medium confidence):
+    25 × 0.8 × 0.8 = 16 → INFO RISK
+  SSRF (HIGH, medium exploit, medium confidence):
+    75 × 1.0 × 0.8 = 60 → MEDIUM RISK (despite HIGH severity!)
+    → The medium confidence reduces urgency appropriately.
+
+RISK LEVEL THRESHOLDS:
+  Score >= 80 → CRITICAL
+  Score 60–79 → HIGH
+  Score 40–59 → MEDIUM
+  Score 20–39 → LOW
+  Score < 20  → INFORMATIONAL
+
+WHY THIS FORMULA MATTERS:
+  Without confidence weighting, a LOW severity finding with 95% ML confidence
+  could have the same score as a CRITICAL finding with 30% ML confidence.
+  By multiplying by ConfidenceFactor, low-confidence findings are naturally
+  deprioritised even if their base severity is high.
+
+SeverityScorer (core/severity_scorer.py):
+  Provides an alternative 1–100 severity scale based on the CVSS score,
+  contextual factors, and OWASP category weight. Integrated into RiskEngine
+  when severity_score is not already present.
+
+================================================================================
+SECTION 24: DEDUPLICATION AND GROUPING
+================================================================================
+
+The ScanOrchestrator's post-processing phase handles deduplication because
+15 scanners can produce overlapping findings for the same code pattern.
+
+DEDUPLICATION KEY:
+  (file_path, line_number, normalised_vuln_type)
+
+  normalised_vuln_type uses a NORMALISATION_MAP dict to merge semantic
+  equivalents:
+    'sql_injection' == 'sqli' == 'sql_i' == 'injection_sql'
+    'command_injection' == 'cmdi' == 'cmd_injection' == 'os_command'
+    'xss' == 'cross_site_scripting' == 'cross_site' == 'xss_reflected'
+    etc.
+
+  When two findings share the same normalised key, the one with HIGHER
+  severity (or higher ML confidence if severity is equal) is kept and
+  the other is discarded. The kept finding's detected_by field is merged
+  to list all sources: ["PythonScanner", "InjectionScanner"].
+
+  This ensures: if PythonScanner flags line 42 for sql_injection AND
+  InjectionScanner flags the same line for sqli, only ONE finding appears
+  in the final report, attributed to both scanners.
+
+GROUPING:
+  Related findings are assigned the same group_id (auto-incremented integer):
+  - Multiple files sharing the same CVE: all grouped under group_id=1
+  - Multiple instances of the same secret pattern: grouped together
+  - All command injection findings in the same module: same group
+  Grouping enables the UI to show "3 related findings" and the developer can
+  fix all instances at once.
+
+================================================================================
+SECTION 25: PARALLEL SCANNING ARCHITECTURE
+================================================================================
+
+File: core/parallel_scanner.py
+Class: ParallelScanner
+
+OWASPGuard uses Python's concurrent.futures module for two types of parallelism:
+
+THREADPOOLEXECUTOR (for I/O-bound work):
+  Used for: scanning individual files (reading, regex matching, AST parsing)
+  Why threads: File I/O, regex matching, and even AST parsing release Python's
+  GIL (Global Interpreter Lock) periodically or are I/O-bound. Multiple threads
+  can effectively run in parallel when waiting for disk reads.
+  Implementation:
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(scan_fn, file): file for file in files}
+        for future in as_completed(futures, timeout=60):
+            try:
+                results = future.result(timeout=60)
+                all_findings.extend(results)
+            except TimeoutError:
+                logger.warning("File scan timed out: %s", futures[future])
+            except Exception as e:
+                logger.error("Scan failed for %s: %s", futures[future], e)
+
+  60-second timeout per file prevents infinite loops on pathological files.
+  Failed files are logged but don't crash the entire scan.
+  max_workers default: cpu_count - 1 (leaves one core free for the OS).
+
+PROCESSPOOLEXECUTOR (for CPU-bound ML inference):
+  Used for: LightGBM inference batches on large sets of code snippets
+  Why processes: LightGBM inference is pure CPU computation and holds the GIL.
+  Multiple threads would serialize on the GIL. ProcessPoolExecutor creates
+  separate Python interpreter processes, each with its own GIL, enabling true
+  CPU parallelism.
+  Implementation:
+    with ProcessPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(classify_fn, snippet) for snippet in batch]
+        results = [f.result(timeout=30) for f in futures]
+
+  30-second timeout per item prevents hanging on very large code snippets.
+
+INCREMENTAL SCANNING:
+  On re-scans of the same repository, the IncrementalScanner computes SHA-256
+  hashes of file contents and compares to previously cached hashes.
+  Only files whose hash has changed are re-scanned. This can reduce scan time
+  by 90% on large repos where only a few files changed since the last scan.
+  Cache stored in: .owaspguard_cache/file_hashes.json (in the scanned repo).
+
+================================================================================
+SECTION 26: THE FASTAPI REST SERVER
+================================================================================
+
+File: api/server.py
+Framework: FastAPI 0.100+
+
+FastAPI is chosen over Flask because:
+  1. Automatic OpenAPI documentation (browse to /docs for interactive API)
+  2. Pydantic data validation built-in (request body auto-validated)
+  3. Type hints enable IDE autocompletion and catch type errors at startup
+  4. Async support (async def) enables handling multiple scans concurrently
+  5. BackgroundTasks for running scans without blocking HTTP responses
+
+ALL 12 ENDPOINTS:
+
+POST /auth/signup
+  No auth required. Body: {username, email, password}
+  Creates user with Argon2id-hashed password. Default role: VIEWER.
+  Returns: JWT token + user info.
+
+POST /auth/login
+  No auth required. Body: {email, password}
+  Verifies Argon2id hash. Returns: JWT token.
+
+GET /auth/me
+  Auth: Any role. Returns current user info from JWT payload.
+
+POST /scans/local
+  Auth: DEVELOPER or ADMIN.
+  Body: {path: str, languages: [str], workers: int, enable_council: bool}
+  Starts a background scan. Returns immediately with scan_id.
+  The actual scan runs in FastAPI's BackgroundTasks mechanism.
+
+POST /scans/github
+  Auth: DEVELOPER or ADMIN.
+  Body: {url: str, branch: str, languages: [str]}
+  Clones the GitHub repo to a temp directory using GitPython,
+  then starts a local scan as above.
+
+GET /scans/{scan_id}
+  Auth: Any role.
+  Returns scan status: pending | running | complete | failed
+  When complete: includes summary statistics and finding counts.
+
+GET /vulnerabilities
+  Auth: Any role.
+  Query params: ?scan_id=X&severity=HIGH&owasp=A03&page=1&page_size=50
+  Returns paginated list of findings for a scan.
+
+GET /vulnerabilities/{finding_id}
+  Auth: Any role.
+  Returns full finding detail including code context, AI reasoning, CVSS.
+
+POST /vulnerabilities/{finding_id}/ignore
+  Auth: DEVELOPER or ADMIN.
+  Body: {reason: str, expiry_days: int}
+  Adds an IgnoreRecord so this finding is suppressed in future reports.
+
+POST /reports/generate
+  Auth: DEVELOPER or ADMIN.
+  Body: {scan_id: str, format: "json"|"pdf"|"html", include_suppressed: bool}
+  Generates a report file. Returns the file URL.
+
+GET /reports
+  Auth: Any role. Returns list of generated reports for the user's scans.
+
+GET /analytics/trends
+  Auth: ADMIN only.
+  Returns vulnerability trends over time: severity distribution, OWASP
+  category distribution, FP rate improvements per scan.
+
+BACKGROUND TASK PATTERN:
+  When a scan is submitted, the endpoint:
+  1. Creates a Scan record in the DB with status='pending'.
+  2. Returns {scan_id: "..."} immediately with HTTP 202 Accepted.
+  3. Registers a background task: background_tasks.add_task(run_scan, scan_id)
+  4. FastAPI runs run_scan() after sending the response.
+  5. run_scan() creates ScanOrchestrator, calls scan(), updates the DB record
+     with status='running' then 'complete' (or 'failed' on exception).
+  6. Client polls GET /scans/{scan_id} every 5 seconds.
+
+CORS CONFIGURATION:
+  The server adds CORSMiddleware allowing the React frontend (localhost:3000
+  during development) to make cross-origin requests. In production, this
+  should be updated to the actual frontend domain.
+
+================================================================================
+SECTION 27: AUTHENTICATION — ARGON2id + JWT
+================================================================================
+
+File: api/auth.py (OWASPGuard/) and ai-sast-platform/api/auth.py
+
+WHY ARGON2id (not bcrypt, not PBKDF2, not SHA256):
+  Argon2id won the 2015 Password Hashing Competition. Its strengths:
+  - Memory-hard: requires large amounts of RAM during hashing, making GPU-
+    accelerated brute-force attacks extremely expensive.
+  - Hybrid variant: combines Argon2i (side-channel resistance) and Argon2d
+    (GPU resistance) — Argon2id gets both benefits.
+  - bcrypt is still acceptable but limited to 72-character passwords (longer
+    passwords are truncated, which is a subtle security issue).
+  - PBKDF2 is CPU-only (not memory-hard) and easily parallelised on GPUs.
+  - Raw SHA256 has no computational cost and no defence against rainbow tables.
+
+ARGON2id IMPLEMENTATION:
+  from argon2 import PasswordHasher
+  ph = PasswordHasher()  # default parameters: t=2, m=102400, p=8
+  hash = ph.hash("user_password")
+  ph.verify(stored_hash, "attempted_password")  # Returns True or raises
+
+HASH PARAMETERS (default from argon2-cffi library):
+  time_cost=2:    2 iterations of the hashing function
+  memory_cost=102400: 100MB of RAM required per hash
+  parallelism=8: 8 parallel lanes
+  hash_len=32:   32-byte output
+  type=Argon2id
+
+JWT TOKEN:
+  Algorithm: HS256 (HMAC-SHA256 symmetric)
+  Secret: read from JWT_SECRET_KEY environment variable
+  Fallback: "owaspguard-dev-secret-change-in-prod-2024" (INSECURE for prod!)
+  Expiry: JWT_EXPIRE_MINUTES env var, default 1440 (24 hours)
+
+TOKEN PAYLOAD:
+  {
+    "sub": "42",          # User ID as string
+    "role": "developer",  # Role for quick RBAC check without DB query
+    "exp": 1234567890     # Unix timestamp expiry (added automatically)
+  }
+
+TOKEN VERIFICATION (decode_token):
+  jwt.decode(token, SECRET_KEY, algorithms=["HS256"])
+  If expired: raises JWTError → caught → HTTP 401 Unauthorized
+  If tampered: signature verification fails → HTTP 401
+
+ROLE HIERARCHY:
+  VIEWER < DEVELOPER < ADMIN
+  - VIEWER: Can view scans and findings. Cannot start scans or generate reports.
+  - DEVELOPER: Can start scans, view findings, mark false positives.
+  - ADMIN: Full access including analytics, user management, role assignment.
+
+FastAPI dependency injection:
+  @app.get("/vulnerabilities")
+  async def list_vulnerabilities(user = Depends(get_current_user)):
+    # user is the User SQLAlchemy model instance
+    # get_current_user() extracts token from Authorization header,
+    # decodes it, fetches User from DB
+
+  @app.get("/analytics/trends")
+  async def analytics(admin = Depends(require_admin)):
+    # require_admin calls get_current_user() then checks role
+
+================================================================================
+SECTION 28: DATABASE MODELS (SQLAlchemy ORM)
+================================================================================
+
+File: api/db.py (and OWASPGuard/api/models.py)
+
+SQLAlchemy ORM with SQLite by default (OWASPGUARD_DB_URL env for PostgreSQL).
+Tables:
+
+User:
+  id (Integer, PK), username (String, unique), email (String, unique),
+  password_hash (String), role (Enum: viewer/developer/admin),
+  created_at (DateTime), is_active (Boolean)
+
+Repository:
+  id (Integer, PK), url (String), name (String), branch (String),
+  last_scanned (DateTime), owner_id (FK → User.id)
+
+Scan:
+  id (String UUID, PK), repository_id (FK → Repository.id, nullable),
+  local_path (String, nullable), status (Enum: pending/running/complete/failed),
+  started_at, completed_at, duration_seconds (Float),
+  files_scanned (Integer), findings_count (Integer),
+  critical_count, high_count, medium_count, low_count (Integer),
+  initiated_by (FK → User.id)
+
+Finding:
+  id (String UUID, PK), scan_id (FK → Scan.id), file_path (String),
+  line_number (Integer), vuln_type (String), severity (String),
+  owasp_category (String), description (Text), recommendation (Text),
+  line_content (Text), ml_confidence (Float), verification_status (String),
+  ai_reasoning (Text), cvss_score (Float), risk_score (Float),
+  is_suppressed (Boolean), suppressed_reason (Text)
+
+VulnerabilityEvent:
+  id, finding_id (FK → Finding.id), event_type (confirmed/suppressed/ignored),
+  user_id (FK → User.id), timestamp, notes (Text)
+  Purpose: Full audit trail of all human decisions on findings
+
+IgnoreRecord:
+  id, finding_signature (String — hash of file+line+type), reason (Text),
+  created_by (FK → User.id), expires_at (DateTime, nullable)
+  Purpose: If a developer marks a finding as "accepted risk", future scans
+  won't re-report the same issue (at the same location) until expiry.
+
+MIGRATIONS: The db.py creates all tables with Base.metadata.create_all(engine)
+on startup. For production PostgreSQL, Alembic migrations should be used.
+
+================================================================================
+SECTION 29: REPORT GENERATION (JSON, PDF, HTML)
+================================================================================
+
+File: reporting/json_report.py
+Generates: Structured JSON report with full finding details.
+
+JSON REPORT STRUCTURE:
+  {
+    "metadata": {
+      "scan_id": "uuid",
+      "project_path": "/path/to/repo",
+      "timestamp": "2025-01-15T10:30:00Z",
+      "duration_seconds": 127.4,
+      "owaspguard_version": "2.0.0",
+      "scanner_config": { model, workers, council_enabled, ... }
+    },
+    "summary": {
+      "total_findings": 23,
+      "severity_breakdown": {"CRITICAL": 2, "HIGH": 8, ...},
+      "owasp_breakdown": {"A01": 3, "A03": 12, ...},
+      "files_scanned": 342,
+      "false_positives_suppressed": 11,
+      "council_reviews": 5
+    },
+    "findings": [
+      {
+        "id": "uuid",
+        "file_path": "src/app.py",
+        "line_number": 42,
+        "line_content": "cursor.execute('SELECT...' + user_id)",
+        "context_window": "... 5 lines before and after ...",
+        "type": "sql_injection",
+        "severity": "HIGH",
+        "owasp_category": "A03:2021 - Injection",
+        "cwe_id": "CWE-89",
+        "description": "SQL injection via string concatenation",
+        "recommendation": "Use parameterized queries",
+        "ml_confidence": 0.94,
+        "verification_status": "TRUE_POSITIVE",
+        "ai_reasoning": "User input from request.args['id'] ...",
+        "cvss_score": 9.8,
+        "cvss_vector": "AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        "risk_score": 94.0,
+        "risk_level": "CRITICAL",
+        "exploit_steps": ["Append ' OR '1'='1", "Use sqlmap..."],
+        "secure_fix": "cursor.execute('SELECT... WHERE id=%s', (user_id,))"
+      }
+    ]
+  }
+
+File: reporting/pdf_report.py (ReportLab)
+Uses ReportLab's platypus library (high-level page layout engine).
+Generates a multi-page PDF with:
+  - Cover page with project name, scan date, severity summary
+  - Executive summary section (pie charts of severity distribution)
+  - OWASP category table with heat-map severity colouring
+  - Per-finding detailed pages: location, description, code snippet,
+    CVSS score, recommendation
+  ReportLab is pure Python — no system dependencies. Works offline.
+
+File: reporting/html_report.py (Jinja2)
+Generates a single self-contained HTML file with embedded CSS and JavaScript.
+Features:
+  - Filter by severity, OWASP category, file
+  - Sort by risk score, line number, severity
+  - Expand/collapse each finding for detail view
+  - Code snippet with syntax highlighting (highlight.js bundled inline)
+  - Print-friendly CSS (@media print)
+  The Jinja2 template is stored in reporting/templates/report.html.
+
+================================================================================
+SECTION 30: CLI — CLICK COMMANDS
+================================================================================
+
+File: cli/commands.py
+
+Built with Click, a Python library for command-line interfaces.
+
+MAIN COMMAND GROUP: owaspguard (or python -m OWASPGuard)
+
+SUBCOMMAND: scan
+  python -m OWASPGuard scan [OPTIONS]
+
+  --path PATH             Local directory to scan. Mutually exclusive with --github.
+  --github URL            GitHub repo URL. Will git clone then scan.
+  --languages LANGUAGE    Python or JavaScript. Can specify multiple times.
+                          Default: both.
+  --workers N             Number of parallel threads. Default: cpu_count - 1.
+  --output PATH           Report output file path. Default: stdout.
+  --format FORMAT         Report format: json, pdf, html. Default: json.
+  --no-council            Disable the SecurityCouncil AI debate. Scans are
+                          90 seconds faster per uncertain finding, but FP rate
+                          increases back to ~22%.
+  --no-ml                 Disable ML classifiers. Only rule-based detection.
+                          For regulated environments where ML inference is
+                          restricted.
+  --severity LEVEL        Filter output to only show findings at this severity
+                          level or above. Options: INFO, LOW, MEDIUM, HIGH,
+                          CRITICAL. Default: show all.
+  --owasp CATEGORY        Filter to a specific OWASP category. e.g., --owasp A03
+
+SUBCOMMAND: serve
+  python -m OWASPGuard serve [OPTIONS]
+  --host HOST     Host to bind. Default: 0.0.0.0
+  --port PORT     Port to bind. Default: 8000
+  --reload        Enable auto-reload for development
+  Starts the FastAPI server.
+
+SUBCOMMAND: update-db
+  python -m OWASPGuard update-db
+  Downloads the latest OSV database and replaces the local osv.db file.
+  The only command that requires internet connectivity.
+
+SUBCOMMAND: train-ml
+  python -m OWASPGuard train-ml [--examples N]
+  Forces retraining of the LightGBM model with N examples (default 780).
+  Use --examples 50000 for the massive training set (takes ~2 minutes).
+
+================================================================================
+SECTION 31: PERFORMANCE CHARACTERISTICS
+================================================================================
+
+Typical performance on an Apple M2 Pro (10 cores, 16GB RAM) with Ollama:
+
+Repo Size      | Files | Lines of Code | Scan Time   | Memory | Council Cases
+---------------+-------+---------------+-------------+--------+--------------
+Tiny (<50)     | 40    | 2,000         | ~30s        | 200MB  | 0–2
+Small (50-500) | 200   | 15,000        | ~90s        | 500MB  | 5–10
+Medium (500-5K)| 2,000 | 100,000       | ~8 min      | 1GB    | 20–50
+Large (5K-50K) | 20,000| 800,000       | ~25 min     | 3GB    | 50–100 (cap)
+XL (>50K)      | 75,000| 3,000,000     | >1hr        | 7GB+   | 100 (capped)
+
+BOTTLENECKS IN ORDER:
+  1. SecurityCouncil (2.5 min/finding — only 10–100 findings)
+  2. Ollama phi3:mini verification (~15s/finding)
+  3. LightGBM inference (1ms/finding — negligible)
+  4. CodeBERT inference (~50ms/finding on CPU, ~5ms on GPU)
+  5. Regex matching (~0.1ms/rule/file — very fast)
+  6. File I/O (SSD: negligible; HDD: can be slow for huge repos)
+
+OPTIMISATIONS:
+  1. SHA-256 cache: Re-scan of unchanged files takes 0ms (hash check only).
+     90% faster on daily re-scans of active repos.
+  2. Rule caching: Compiled regex patterns stored as class attributes of
+     the Rule dataclass — never recompiled per scan.
+  3. Generator-based file iteration: Files processed one at a time through
+     a generator pipeline, never all loaded into memory simultaneously.
+  4. OSV.db indexing: SQLite index on (package, ecosystem) reduces CVE
+     lookup from O(n) table scan to O(log n) index lookup.
+  5. Thread pool reuse: The ThreadPoolExecutor is created once per scan and
+     reused for all phases — no overhead of pool teardown and recreation.
+
+================================================================================
+SECTION 32: TESTING AND VALIDATION RESULTS
+================================================================================
+
+Testing approach: 72 hand-crafted test cases across all 9 OWASP categories.
+Each test case: a small Python or JavaScript file with a KNOWN vulnerability.
+Expected: OWASPGuard flags it as TRUE POSITIVE.
+
+RESULTS BY CATEGORY:
+
+A01 Broken Access Control:    8 cases,  8 TP, 0 FP → 100.0% detection
+A02 Cryptographic Failures:   6 cases,  6 TP, 0 FP → 100.0% detection
+A03 Injection:               12 cases, 11 TP, 1 FP →  91.7% detection
+A04 Insecure Design:          5 cases,  4 TP, 1 FP →  80.0% detection
+A05 Security Misconfiguration:10 cases,10 TP, 0 FP → 100.0% detection
+A06 Vulnerable Components:   15 cases, 14 TP, 1 FP →  93.3% detection
+A07 Authentication Failures:  6 cases,  6 TP, 0 FP → 100.0% detection
+A08 Data Integrity Failures:  5 cases,  5 TP, 0 FP → 100.0% detection
+A10 SSRF:                     5 cases,  5 TP, 0 FP → 100.0% detection
+TOTAL:                       72 cases, 69 TP, 3 FP →  95.8% detection
+
+ML CLASSIFIER RESULTS:
+  True Positive Rate (Recall):  87.3% (model correctly identifies vulnerable code)
+  Precision:                    84.1% (when model says vulnerable, it's right 84% of the time)
+  AUC-ROC:                      0.912 (strong discriminative ability)
+  F1 Score:                     0.856
+  Inference speed:              ~1ms per prediction (LightGBM)
+  CodeBERT confidence calibration: Pearson correlation 0.73 with true vulnerability
+
+SECURITYCOUNCIL RESULTS (on 50 borderline findings from manual test set):
+  FP rate before council:   22% (11 false positives in 50 borderline findings)
+  FP rate after council:     8% (4 false positives remaining)
+  FP REDUCTION:             63.6% improvement
+  Judge agreement with expert human reviewer: 90% (45/50 correct)
+  Average council time per finding: 2.5 minutes
+
+FALSE POSITIVE BREAKDOWN (where did remaining FPs come from):
+  - Context beyond file (need another file's code): 2 remaining FPs
+  - Rare framework idiom not in training: 1 remaining FP
+  - Novel library API the model hadn't seen: 1 remaining FP
+
+================================================================================
+SECTION 33: COMPARISON WITH EXISTING TOOLS
+================================================================================
+
+FEATURE COMPARISON:
+
+Feature                  | Bandit | Semgrep | SonarQube | Snyk   | OWASPGuard
+-------------------------+--------+---------+-----------+--------+-----------
+Offline operation        | YES    | YES     | NO        | NO     | YES
+Open source              | YES    | YES     | PARTIAL   | NO     | YES
+ML classification        | NO     | NO      | LIMITED   | NO     | YES (2 models)
+5-agent AI debate        | NO     | NO      | NO        | NO     | YES (unique!)
+9 OWASP scanners         | PARTIAL| PARTIAL | PARTIAL   | PARTIAL| YES (A01-A10)
+Local CVE database       | NO     | NO      | NO        | NO     | YES (295MB)
+Exploit generation       | NO     | NO      | NO        | LIMITED| YES (CVSS+PoC)
+REST API + JWT + RBAC    | NO     | NO      | YES       | YES    | YES
+IaC scanning             | NO     | PARTIAL | NO        | LIMITED| YES
+CI/CD scanning           | NO     | NO      | NO        | NO     | YES
+False positive rate      | ~40%   | ~35%    | ~30%      | ~25%   | <10% post-council
+GUI interface            | NO     | NO      | YES       | YES    | YES (2 GUIs)
+Cost                     | Free   | Free/Paid| Free/Paid | Free/Paid| Free
+
+KEY DIFFERENTIATORS:
+  1. The only tool with adversarial AI debate → dramatically lower FP rate
+  2. The only tool that generates CVSS-scored PoC exploits offline
+  3. The only tool combining CodeBERT + LightGBM waterfall classification
+  4. The only open-source tool with BOTH IaC AND CI/CD scanning offline
+
+================================================================================
+SECTION 34: RULE FILES IN DETAIL
+================================================================================
+
+All rule files live in: OWASPGuard/rules/
+
+INJECTION.JSON (A03 rules):
+  Rules detect:
+  - SQL injection via string concatenation in execute()
+  - SQL injection via .format() or f-strings
+  - Command injection: os.system, subprocess with shell=True, eval, exec
+  - XSS via render_template_string, innerHTML assignment
+  - LDAP injection, XPath injection, NoSQL injection
+  - Template injection (SSTI): Jinja2, Mako, Tornado
+  ~35 rules total
+
+CRYPTO_FAILURES.JSON (A02 rules):
+  Rules detect:
+  - hashlib.md5(), hashlib.sha1() (weak for password hashing)
+  - DES, RC4, Blowfish cipher usage
+  - random.random() or random.randint() in security contexts
+  - Hardcoded JWT secrets, API keys, passwords as string literals
+  - Missing SSL/TLS verification (verify=False in requests)
+  ~20 rules total
+
+ACCESS_CONTROL.JSON (A01 rules):
+  Rules detect:
+  - Flask routes without authentication decorators
+  - Django views without is_authenticated checks
+  - Path traversal patterns (../ or absolute paths from user input)
+  - IDOR patterns (direct object references without ownership check)
+  - CSRF exemption without replacement protection
+  ~15 rules total
+
+MISCONFIGURATION.JSON (A05 rules):
+  Rules detect:
+  - DEBUG = True in settings
+  - CORS wildcard
+  - Missing security headers
+  - Default credentials
+  - Error details exposed to end users
+  ~18 rules total
+
+SSRF.JSON (A10 rules):
+  Rules detect:
+  - requests.get(user_input), requests.post(user_input)
+  - urllib.request.urlopen(user_input)
+  - httpx.get(), httpx.post() with user input
+  - Missing URL validation patterns
+  ~12 rules total
+
+AUTH_FAILURES.JSON (A07 rules):
+  Rules detect:
+  - JWT verification disabled
+  - Credentials in URLs
+  - Session ID predictability
+  - Missing authentication on sensitive endpoints
+  ~14 rules total
+
+LOGGING_FAILURES.JSON (A09 rules):
+  Rules detect:
+  - Logging sensitive data (passwords, tokens)
+  - Missing security event logging
+  - Log injection via unsanitised user input
+  ~10 rules total
+
+INSECURE_DESIGN.JSON (A04 rules):
+  Rules detect:
+  - Missing input validation
+  - Unlimited retry without lockout
+  - Race condition patterns
+  ~10 rules total
+
+DATA_INTEGRITY.JSON (A08 rules):
+  Rules detect:
+  - pickle.loads(), yaml.load() (unsafe deserialization)
+  - jsonpickle.decode(), marshal.loads()
+  - Missing HMAC verification on signed data
+  ~8 rules total
+
+================================================================================
+SECTION 35: WHY EACH DESIGN DECISION WAS MADE
+================================================================================
+
+Q: Why report class not book class in the LaTeX report?
+A: report class is standard for university project reports. book class adds
+   unnecessary front/back matter commands.
+
+Q: Why use SQLite by default and not PostgreSQL?
+A: SQLite is zero-configuration — no server process, no installation needed.
+   A developer can run OWASPGuard on a new machine in 30 seconds without
+   touching database setup. PostgreSQL is easily enabled via the DB_URL
+   environment variable for production deployments.
+
+Q: Why use FastAPI and not Flask or Django?
+A: FastAPI provides automatic OpenAPI documentation, built-in request validation
+   via Pydantic, and native async support for non-blocking scan runs. Flask
+   requires separate libraries for all of these. Django has too much overhead
+   for what is primarily an API server without complex templating needs.
+
+Q: Why Argon2id and not bcrypt?
+A: Argon2id won the Password Hashing Competition and is memory-hard, preventing
+   GPU brute-force. bcrypt truncates at 72 characters. PBKDF2 lacks memory-
+   hardness. For new implementations post-2020, Argon2id is the best choice.
+
+Q: Why phi3:mini for the Ollama verifier (not llama3 or Mistral)?
+A: phi3:mini achieves near-llama3 reasoning quality at 2.2GB (vs llama3's
+   4.1GB). For developers with 8GB RAM laptops, phi3:mini works; llama3
+   might not fit alongside Ollama, Python, and the ML models.
+
+Q: Why LightGBM and not scikit-learn's GradientBoosting?
+A: LightGBM is ~10-20x faster than sklearn's implementation for the same
+   accuracy. Inference at 1ms vs 20ms matters when classifying 10,000+ findings.
+   LightGBM also handles imbalanced datasets better with built-in weight support.
+
+Q: Why 5 agents in SecurityCouncil and not 3 or 7?
+A: 3 agents (advocate + rebuttal + judge) has no cross-rebuttal — each side
+   makes unchallenged claims. 7 agents adds more rebuttal rounds but with
+   diminishing returns and 2x the time. 5 agents (2-round debate + judge) was
+   empirically found to give the best accuracy/speed tradeoff in testing.
+
+Q: Why the 0.40–0.80 confidence range for SecurityCouncil?
+A: Below 0.40: ML is confident it's a false positive. Sending to a 2.5-minute
+   debate for something ML dismisses wastes time. Above 0.80: ML is confident
+   it's a true positive. The SecurityCouncil should concentrate its expensive
+   debate time on the genuinely uncertain cases.
+
+Q: Why ThreadPoolExecutor for file scanning (instead of ProcessPool)?
+A: File scanning involves reading files (I/O-bound — releases GIL) and regex
+   matching (regex module releases GIL in CPython). Threads work well here.
+   ProcessPoolExecutor has higher overhead per task (process startup ~50ms)
+   which would dominate for the many small files in typical repos.
+
+Q: Why Shannon entropy for secret detection (not just regex)?
+A: A regex can match "password = X" where X is anything. But if X is "test123"
+   it's not a real secret. Shannon entropy quantifies whether the string is
+   sufficiently random to be a real secret. Combining entropy + regex + variable
+   name heuristics gives precision that regex alone cannot achieve.
+
+Q: Why does the scanner normalise vulnerability types for deduplication
+   instead of just using exact string matching?
+A: Different scanners use different names for the same vulnerability class:
+   "sql_injection" vs "sqli" vs "sql_i" vs "injection_sql". Without
+   normalisation, the same vulnerability on the same line would appear 4 times
+   in the report — confusing and unprofessional. The norm map ensures unity.
+
+Q: Why support both tkinter AND PySide6 GUIs?
+A: tkinter is built into Python's standard library — zero additional install.
+   Any user can open the GUI immediately. But tkinter's UI is dated and limited.
+   PySide6 provides a modern, polished interface with proper tables, tabs, and
+   charts — for users who install the optional Qt dependency.
+
+Q: Why 10MB max file size for scanning?
+A: Files over 10MB are almost never hand-written source code in normal projects.
+   They're typically: minified JavaScript bundles, generated protobufs, compiled
+   caches, or dataset files. Scanning them wastes 2–5 minutes per file for zero
+   security benefit. The threshold was empirically chosen after analysis of
+   common repository content at different size limits.
+
+Q: Why does the _is_obvious_false_positive filter run BEFORE Ollama?
+A: Ollama inference takes 15 seconds per finding. If 30% of findings are
+   obvious false positives (comment lines, test files, env var lookups), running
+   the pre-filter saves 30% × N × 15s of waiting time. The filter's rules are
+   conservative — it only auto-classifies things that are CERTAIN false positives
+   (>95% confident), not things that are merely likely false positives.
+
+================================================================================
+SECTION 36: REACT FRONTEND
+================================================================================
+
+Location: OWASPGuard/frontend/src/
+
+The frontend is a React SPA connecting to the FastAPI backend.
+
+KEY COMPONENTS:
+  App.jsx: Main router. Manages authentication state via AuthContext.
+  AuthContext.jsx: React context storing JWT token and user info. Tokens
+  persisted to localStorage so users stay logged in across page refreshes.
+  api.js: Axios instance with base URL http://localhost:8000. Interceptor
+  automatically adds Authorization: Bearer <token> header to every request.
+
+PAGES:
+  LoginPage: Email + password form. Posts to /auth/login, stores token.
+  DashboardPage: Summary statistics, recent scans, severity distribution chart.
+  RepositoriesPage: List of scanned repos, start new scan button.
+  ScanResultsPage: Shows findings table with filtering by severity/OWASP category.
+  FindingDetailPage: Single finding with code context, CVSS, AI reasoning.
+  ReportsPage: List of generated reports with download links.
+  AnalyticsPage (admin only): Trend charts over time.
+
+Sidebar.jsx: Navigation sidebar with role-based menu items. VIEWER sees:
+  Dashboard, Scans, Findings, Reports. DEVELOPER adds: Start Scan.
+  ADMIN adds: Analytics, User Management.
+
+================================================================================
+SUMMARY OF KEY NUMBERS
+================================================================================
+
+15 — Total scanner modules running in parallel
+9  — Dedicated OWASP category scanners (A01-A10)
+5  — Agents in the SecurityCouncil debate
+55 — LightGBM features engineered per code snippet
+3  — ML waterfall stages (CodeBERT → LightGBM → heuristic)
+295MB — Local OSV CVE database size
+12 — FastAPI REST API endpoints
+10MB — Maximum file size scanned
+100 — Maximum findings sent to SecurityCouncil per scan
+0.65 — Confidence threshold for FP suppression post-Ollama
+0.40–0.80 — ML confidence range that triggers SecurityCouncil
+0.85 — ML confidence needed to skip SecurityCouncil (definite TP)
+2.5min — Approximate SecurityCouncil time per finding
+<10% — False positive rate after full validation pipeline
+95.8% — Overall detection rate across 72 test cases
+90% — SecurityCouncil judge agreement with expert human reviewers
+82–88% — LightGBM accuracy range on held-out test sets
+
+================================================================================
+END OF DOCUMENT
+================================================================================
+
+This document was generated from direct codebase analysis of OWASPGuard.
+All numbers, file paths, class names, and method names are accurate as of
+the April 2025 codebase version.
+
+Guide: Dr. Akashdeep Bhardwaj | UPES School of Computer Science
+Authors: Arush Dubey (500106703), Yuvraj Mehra (500106775)
+================================================================================

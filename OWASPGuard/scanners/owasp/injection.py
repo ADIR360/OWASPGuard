@@ -20,16 +20,65 @@ class InjectionScanner:
     - Code Injection
     """
     
+    # Patterns that strongly indicate a file is training/test data rather than
+    # production code — if a file has many of these it is almost certainly safe.
+    _TRAINING_DATA_INDICATORS = [
+        r"#.*training\s+data",
+        r"TrainingData",
+        r"generate_.*_examples",
+        r",\s*{}\s*,\s*[01]\s*\)",   # (code, {}, 0/1) — labeled training tuple
+        r"\(\s*'[^']*execute[^']*'\s*,\s*{",  # ('cursor.execute...', {}, 1)
+    ]
+
+    def _is_training_data_file(self, content: str, file_path: Path) -> bool:
+        """Return True if the file looks like ML training / test fixture data."""
+        # Check filename first
+        name = file_path.name.lower()
+        if any(k in name for k in ['training', 'fixture', 'mock', 'test_data', 'sample_data']):
+            return True
+        # Check content for characteristic training-data patterns
+        matches = 0
+        for pat in self._TRAINING_DATA_INDICATORS:
+            if re.search(pat, content, re.IGNORECASE):
+                matches += 1
+                if matches >= 2:
+                    return True
+        return False
+
+    def _line_is_in_string_literal(self, line: str) -> bool:
+        """
+        Heuristic: return True if the dangerous pattern is inside a string
+        literal rather than actual executed code.
+
+        Common training-data patterns look like:
+          ('cursor.execute("SELECT..." + var)', {}, 1),
+          ("os.system('rm -rf ' + path)", {}, 1),
+        These have the dangerous token embedded in a quoted string.
+        """
+        stripped = line.strip()
+        # Lines that start with ( ' or ( " are likely string-literal tuples
+        if re.match(r'''^\(?['"]''', stripped):
+            return True
+        # The pattern `('dangerous_code', ...` — opening paren + quote
+        if re.search(r'''\(\s*['"][^'"]*(?:execute|os\.system|eval|exec)[^'"]*['"]\s*,''', stripped):
+            return True
+        return False
+
     def scan_file(self, file_path: Path) -> List[Dict]:
         """Scan for all injection types"""
         findings = []
-        
+
         try:
             with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
                 content = f.read()
         except:
             return []
-        
+
+        # Skip files that are training data / test fixtures — they contain
+        # intentionally vulnerable code strings that are NOT real vulnerabilities.
+        if self._is_training_data_file(content, file_path):
+            return []
+
         findings.extend(self._check_sql_injection(content, file_path))
         findings.extend(self._check_command_injection(content, file_path))
         findings.extend(self._check_nosql_injection(content, file_path))
@@ -37,31 +86,41 @@ class InjectionScanner:
         findings.extend(self._check_xxe(content, file_path))
         findings.extend(self._check_ssti(content, file_path))
         findings.extend(self._check_code_injection(content, file_path))
-        
+
         return findings
-    
+
     def _check_sql_injection(self, content: str, file_path: Path) -> List[Dict]:
         """Check for SQL injection"""
         findings = []
-        
+        MAX_PER_FILE = 10  # cap to avoid explosion from data-heavy files
+
         # Pattern: SQL queries with string concatenation
         sql_patterns = [
             r'execute\s*\([^)]*\+',
             r'executemany\s*\([^)]*\+',
-            r'query\s*=\s*["\'].*\+.*request\.',
+            r'query\s*=\s*["\x27].*\+.*request\.',
             r'cursor\.execute\([^)]*\+',
             r'db\.execute\([^)]*\+',
             r'\.query\([^)]*\+',
         ]
-        
+
         lines = content.split('\n')
-        
+
         for i, line in enumerate(lines):
+            if len(findings) >= MAX_PER_FILE:
+                break
+            # Skip lines where the vulnerable pattern is inside a string literal
+            # (training data tuples, docstrings, comments with examples, etc.)
+            stripped = line.strip()
+            if stripped.startswith('#') or stripped.startswith('//'):
+                continue
+            if self._line_is_in_string_literal(line):
+                continue
             for pattern in sql_patterns:
                 if re.search(pattern, line):
                     # Check if parameterized
                     is_parameterized = any(param in line for param in ['?', '%s', '%(', ':', 'execute('])
-                    
+
                     if not is_parameterized or '+' in line:
                         findings.append({
                             'rule_id': f'A03-SQL-{i}-{hash(line) % 10000}',
@@ -77,13 +136,16 @@ class InjectionScanner:
                             'recommendation': 'Use parameterized queries (prepared statements)',
                             'scan_type': 'SAST'
                         })
-        
+                        break  # one finding per line
+
         return findings
+
     
     def _check_command_injection(self, content: str, file_path: Path) -> List[Dict]:
         """Check for command injection"""
         findings = []
-        
+        MAX_PER_FILE = 10
+
         # Pattern: Command execution with user input
         cmd_patterns = [
             r'os\.system\([^)]*\+',
@@ -93,10 +155,17 @@ class InjectionScanner:
             r'os\.popen\([^)]*\+',
             r'popen\s*\([^)]*\+',
         ]
-        
+
         lines = content.split('\n')
-        
+
         for i, line in enumerate(lines):
+            if len(findings) >= MAX_PER_FILE:
+                break
+            stripped = line.strip()
+            if stripped.startswith('#') or stripped.startswith('//'):
+                continue
+            if self._line_is_in_string_literal(line):
+                continue
             for pattern in cmd_patterns:
                 if re.search(pattern, line):
                     findings.append({
@@ -113,8 +182,10 @@ class InjectionScanner:
                         'recommendation': 'Use subprocess with list arguments and shell=False, or use shlex.quote()',
                         'scan_type': 'SAST'
                     })
-        
+                    break  # one finding per line
+
         return findings
+
     
     def _check_nosql_injection(self, content: str, file_path: Path) -> List[Dict]:
         """Check for NoSQL injection (MongoDB)"""

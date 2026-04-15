@@ -158,4 +158,73 @@ const getExploitAnalysis = async (authToken, vulnId) => {
   return data
 }
 
-export { runScan, getApiBase, downloadPdfReport, connectGitHub, previewGitHubRepos, runExploitAnalysis, getExploitAnalysis }
+/**
+ * Deep-context exploitability analysis — streams SSE steps in real-time.
+ *
+ * @param {string}   authToken  - JWT bearer token
+ * @param {number}   vulnId     - Finding ID
+ * @param {Function} onStep     - Called with each parsed step object
+ * @param {Function} onDone     - Called when the stream ends (no args)
+ * @param {Function} onError    - Called with an error message string
+ * @returns {{ close: Function }} - Call close() to abort the stream
+ */
+const streamDeepAnalysis = (authToken, vulnId, onStep, onDone, onError) => {
+  const base = getApiBase()
+  // EventSource doesn't support custom headers natively — pass token as query param.
+  // The backend reads it from the Authorization header; we use fetch + ReadableStream instead.
+  const url = `${base}/vulnerabilities/${vulnId}/deep-analyze`
+
+  let aborted = false
+  const controller = new AbortController()
+
+  fetch(url, {
+    headers: { Authorization: `Bearer ${authToken}` },
+    signal: controller.signal,
+  })
+    .then((res) => {
+      if (!res.ok) throw new Error(`Deep analysis failed (${res.status})`)
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+
+      const pump = () => {
+        reader.read().then(({ done, value }) => {
+          if (aborted || done) {
+            onDone && onDone()
+            return
+          }
+          buffer += decoder.decode(value, { stream: true })
+          const lines = buffer.split('\n')
+          buffer = lines.pop() // keep incomplete line
+
+          for (const line of lines) {
+            const trimmed = line.trim()
+            if (!trimmed.startsWith('data:')) continue
+            const raw = trimmed.slice(5).trim()
+            if (!raw) continue
+            try {
+              const step = JSON.parse(raw)
+              if (step.type === 'done') { onDone && onDone(); return }
+              onStep && onStep(step)
+            } catch { /* ignore parse error */ }
+          }
+          pump()
+        }).catch((err) => {
+          if (!aborted) onError && onError(err.message)
+        })
+      }
+      pump()
+    })
+    .catch((err) => {
+      if (!aborted) onError && onError(err.message)
+    })
+
+  return {
+    close: () => {
+      aborted = true
+      controller.abort()
+    },
+  }
+}
+
+export { runScan, getApiBase, downloadPdfReport, connectGitHub, previewGitHubRepos, runExploitAnalysis, getExploitAnalysis, streamDeepAnalysis }

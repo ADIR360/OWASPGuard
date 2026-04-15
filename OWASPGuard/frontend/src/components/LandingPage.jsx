@@ -350,6 +350,13 @@ export function LandingPage() {
   const navigate = useNavigate()
   const [loaded, setLoaded] = useState(false)
 
+  // If user is already logged in, go straight to the dashboard
+  useEffect(() => {
+    if (user) {
+      navigate('/dashboard', { replace: true })
+    }
+  }, [user, navigate])
+
   useEffect(() => {
     const timer = setTimeout(() => setLoaded(true), 100)
     return () => clearTimeout(timer)
@@ -380,7 +387,8 @@ export function LandingPage() {
             <span className="landing-nav-avatar">{user?.username?.[0]?.toUpperCase() || '?'}</span>
             <span className="landing-nav-username">{user?.username}</span>
           </div>
-          <button className="landing-nav-signout" onClick={logout}>Sign In</button>
+          <button className="landing-nav-signout" onClick={user ? logout : () => navigate('/dashboard')}>
+            {user ? 'Sign Out' : 'Sign In'}</button>
         </div>
       </nav>
 

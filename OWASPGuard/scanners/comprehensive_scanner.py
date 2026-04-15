@@ -254,6 +254,13 @@ class ComprehensiveScanner:
         if '/migrations/' in path_str or '/migrate/' in path_str:
             return True
 
+        # ── ML training data / fixture files ─────────────────────────────
+        # Files that contain intentional vulnerable code as labeled examples.
+        # Scanning these creates massive false positives.
+        training_indicators = ['training_data', 'training_data_generator', 'ml_classifier']
+        if any(ind in path_str for ind in training_indicators):
+            return True
+
         return False
     
     # ──────────────────────────────────────────────────────────────────
@@ -414,15 +421,21 @@ class ComprehensiveScanner:
     def _is_false_positive(self, line: str, file_path: Path = None) -> bool:
         """Check if line is likely false positive with deep context analysis."""
         line_lower = line.lower().strip()
-        
+
         # Comments
         if line_lower.startswith('#') or line_lower.startswith('//') or line_lower.startswith('/*'):
             return True
-        
+
         # String definitions inside docstrings or multi-line strings
         if line_lower.startswith('"""') or line_lower.startswith("'''"):
             return True
-        
+
+        # Training data tuple pattern: ('vulnerable_code_string', {}, 0/1),
+        # These are labeled examples where the code is inside a string, not executed.
+        import re as _re
+        if _re.search(r'''^\s*\(?\s*['"][^'"]*(?:execute|os\.system|eval|exec|shell=True)[^'"]*['"]\s*,\s*\{''', line):
+            return True
+
         # Example/placeholder patterns (even without comment markers)
         placeholder_words = [
             'example', 'todo', 'fixme', 'xxx', 'placeholder',
@@ -431,11 +444,11 @@ class ComprehensiveScanner:
         ]
         if any(word in line_lower for word in placeholder_words):
             return True
-        
+
         # Import statements (not vulnerabilities themselves)
         if line_lower.startswith('import ') or line_lower.startswith('from '):
             return True
-        
+
         return False
 
     def _is_hardcoded_secret_fp(self, line: str, match: str, file_path: Path) -> bool:

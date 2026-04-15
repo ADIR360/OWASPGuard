@@ -6,7 +6,6 @@ import { ViolationsPanel } from './components/ViolationsPanel'
 import { SummaryCards } from './components/SummaryCards'
 import { AnalyticsPanel } from './components/AnalyticsPanel'
 import { LoginPage } from './components/LoginPage'
-import { LandingPage } from './components/LandingPage'
 import { MemberManagement } from './components/MemberManagement'
 import { SettingsPage } from './components/SettingsPage'
 import { ScansPage } from './components/ScansPage'
@@ -35,6 +34,7 @@ function filterFalsePositives(findings) {
 function Dashboard() {
   const { user, token } = useAuth()
   const [findings, setFindings] = useState([])
+  const [severitySummary, setSeveritySummary] = useState(null)
   const [stats, setStats] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
@@ -57,12 +57,13 @@ function Dashboard() {
     const headers = { Authorization: `Bearer ${token}` }
     const base = getApiBase()
 
-    // Fetch all stored findings
-    fetch(`${base}/dashboard/findings`, { headers })
+    // Fetch all stored findings (limit 200 for fast initial load; full counts come from severity_summary)
+    fetch(`${base}/dashboard/findings?limit=200`, { headers })
       .then((r) => (r.ok ? r.json() : Promise.reject()))
       .then((data) => {
         const raw = data.findings || []
         setFindings(filterFalsePositives(raw))
+        if (data.severity_summary) setSeveritySummary(data.severity_summary)
       })
       .catch(() => {})
 
@@ -71,6 +72,8 @@ function Dashboard() {
       .then((r) => (r.ok ? r.json() : Promise.reject()))
       .then((data) => {
         setStats(data)
+        // stats also has by_severity — use it as fallback
+        if (!severitySummary && data.by_severity) setSeveritySummary(data.by_severity)
       })
       .catch(() => {})
   }, [token])
@@ -81,13 +84,19 @@ function Dashboard() {
     if (!token) return
     const headers = { Authorization: `Bearer ${token}` }
     const base = getApiBase()
-    fetch(`${base}/dashboard/findings`, { headers })
+    fetch(`${base}/dashboard/findings?limit=200`, { headers })
       .then(r => r.ok ? r.json() : Promise.reject())
-      .then(data => setFindings(filterFalsePositives(data.findings || [])))
+      .then(data => {
+        setFindings(filterFalsePositives(data.findings || []))
+        if (data.severity_summary) setSeveritySummary(data.severity_summary)
+      })
       .catch(() => {})
     fetch(`${base}/stats`, { headers })
       .then(r => r.ok ? r.json() : Promise.reject())
-      .then(data => setStats(data))
+      .then(data => {
+        setStats(data)
+        if (data.by_severity) setSeveritySummary(data.by_severity)
+      })
       .catch(() => {})
   }, [token])
 
@@ -157,7 +166,7 @@ function Dashboard() {
 
       {error && <div className="error-banner">{error}</div>}
 
-      <SummaryCards findings={findings} />
+      <SummaryCards findings={findings} severitySummary={severitySummary} />
 
       {stats && (
         <div className="stats-bar">
@@ -191,11 +200,14 @@ function App() {
     return <div className="app"><LoginPage /></div>
   }
 
+  // Logged-in users hitting '/' should go straight to the dashboard
+  // We inject this redirect into the Routes below
+
   return (
     <div className="app">
       <Routes>
-        {/* Landing page — full width, no sidebar */}
-        <Route path="/" element={<LandingPage />} />
+        {/* Root redirect for authenticated users */}
+        <Route path="/" element={<Navigate to="/dashboard" replace />} />
 
         {/* All inner pages — sidebar + main content */}
         <Route
@@ -211,6 +223,8 @@ function App() {
                   <Route path="analytics" element={<AnalyticsPage />} />
                   <Route path="settings" element={<SettingsPage />} />
                   <Route path="admin/members" element={user?.role === 'ADMIN' ? <MemberManagement /> : <Navigate to="/" />} />
+                  {/* Fallback: redirect unknown inner routes to dashboard */}
+                  <Route path="*" element={<Navigate to="dashboard" replace />} />
                 </Routes>
               </main>
             </div>

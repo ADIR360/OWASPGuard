@@ -1,0 +1,236 @@
+\documentclass[12pt,a4paper]{report}
+\usepackage[margin=1in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{tcolorbox}
+\usepackage{enumitem}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{microtype}
+\usepackage{parskip}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{appendix}
+\usepackage{colortbl}
+\usepackage{longtable}
+
+\usetikzlibrary{shapes.geometric,arrows.meta,positioning,fit,backgrounds,shadows,calc,decorations.pathreplacing,chains,matrix,patterns}
+\pgfplotsset{compat=1.18}
+
+\definecolor{owaspBlue}{HTML}{003366}
+\definecolor{owaspAccent}{HTML}{0077B6}
+\definecolor{criticalRed}{HTML}{C0392B}
+\definecolor{highOrange}{HTML}{E67E22}
+\definecolor{mediumYellow}{HTML}{F39C12}
+\definecolor{lowGreen}{HTML}{27AE60}
+\definecolor{codeGray}{HTML}{F8F8F8}
+\definecolor{darkText}{HTML}{2C3E50}
+
+\titleformat{\chapter}[display]{\normalfont\huge\bfseries\color{owaspBlue}}{\chaptertitlename\ \thechapter}{20pt}{\Huge}
+\titleformat{\section}{\Large\bfseries\color{owaspAccent}}{\thesection}{1em}{}
+\titleformat{\subsection}{\large\bfseries\color{darkText}}{\thesubsection}{1em}{}
+
+\lstset{
+  backgroundcolor=\color{codeGray},
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{owaspBlue}\bfseries,
+  commentstyle=\color{lowGreen}\itshape,
+  stringstyle=\color{criticalRed},
+  numberstyle=\tiny\color{gray},
+  frame=single,framerule=0.4pt,framesep=4pt,
+  numbers=left,numbersep=8pt,
+  breaklines=true,breakatwhitespace=true,
+  showstringspaces=false,tabsize=4,captionpos=b
+}
+
+\hypersetup{colorlinks=true,linkcolor=owaspBlue,urlcolor=owaspAccent,citecolor=darkText}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\textcolor{owaspBlue}{OWASPGuard}}
+\fancyhead[R]{\small\leftmark}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\tcbuselibrary{skins,breakable}
+\newtcolorbox{infobox}[1][]{colback=owaspBluepython3 run_gui.py,colframe=owaspBlue,title=#1,fonttitle=\bfseries}
+\newtcolorbox{problembox}{colback=criticalRedpython3 run_gui.py,colframe=criticalRed,title=Problem Statement,fonttitle=\bfseries\color{white},coltitle=white}
+
+\begin{document}
+
+%% ============================= TITLE PAGE =============================
+\begin{titlepage}
+\centering
+\vspace*{0.5cm}
+\begin{tikzpicture}
+  \draw[owaspBlue,line width=3pt] (0,0) rectangle (12,2);
+  \node[font=\Large\bfseries\color{owaspBlue}] at (6,1.3) {UNIVERSITY OF PETROLEUM AND ENERGY STUDIES};
+  \node[font=\normalsize\color{darkText}] at (6,0.5) {School of Computer Science, Dehradun, Uttarakhand};
+\end{tikzpicture}
+\vspace{1cm}
+
+{\Large\bfseries\color{darkText} B.Tech --- Computer Science Engineering}\[0.3em]
+{\large (Cyber Security \& Digital Forensics)}\[2em]
+
+\begin{tikzpicture}
+  \draw[owaspBlue,rounded corners=10pt,line width=2pt,fill=owaspBluecd OWASPGuard
+python3 run_gui.py]
+    (0,0) rectangle (14,3.5);
+  \node[font=\huge\bfseries\color{owaspBlue},align=center] at (7,2.5)
+    {OWASPGuard};
+  \node[font=\large\color{darkText},align=center] at (7,1.5)
+    {Offline AI-Powered OWASP Top 10 Security Scanner};
+  \node[font=\normalsize\color{darkText}] at (7,0.6)
+    {Major Project -- II Report | Academic Year 2024--25};
+\end{tikzpicture}
+
+\vspace{1.5em}
+{\normalsize Submitted in partial fulfilment of the requirements for the degree of}\[0.3em]
+{\large\bfseries Bachelor of Technology in Computer Science Engineering}\[2em]
+
+\begin{tabular}{|l|l|l|}
+\hline
+\rowcolor{owaspBluepython3 run_gui.py}
+\textbf{Specialization} & \textbf{SAP ID} & \textbf{Author Name}\
+\hline
+B.Tech CSE (Cyber Security) & 500106703 & Arush Dubey\
+\hline
+B.Tech CSE (Cyber Security) & 500106775 & Yuvraj Mehra\
+\hline
+\end{tabular}
+
+\vspace{2em}
+\begin{tabular}{rl}
+\textbf{Project Guide:} & Dr.\ Akashdeep Bhardwaj\
+& Professor, School of Computer Science\
+& University of Petroleum and Energy Studies\[0.5em]
+\textbf{Academic Year:} & 2024--25\
+\end{tabular}
+\end{titlepage}
+
+%% ============================= DECLARATION ============================
+\chapter*{Declaration}
+\addcontentsline{toc}{chapter}{Declaration}
+We, Arush Dubey (SAP ID: 500106703) and Yuvraj Mehra (SAP ID: 500106775), students of B.Tech Computer Science Engineering (Cyber Security \& Digital Forensics) at the University of Petroleum and Energy Studies, Dehradun, hereby declare that the project titled \textit{OWASPGuard --- Offline AI-Powered OWASP Top 10 Security Scanner''} submitted as Major Project -- II is our original work.
+
+This project has not been submitted for any other degree or award at any institution. All sources of information and literature used in this report have been duly cited and acknowledged.
+
+\vspace{3em}
+\noindent
+\begin{tabular}{p{7cm}p{7cm}}
+\textbf{Arush Dubey} & \textbf{Yuvraj Mehra}\
+SAP ID: 500106703 & SAP ID: 500106775\[1em]
+Signature: \underline{\hspace{4cm}} & Signature: \underline{\hspace{4cm}}\[1em]
+Date: \underline{\hspace{4cm}} & Date: \underline{\hspace{4cm}}\
+\end{tabular}
+
+%% ============================= CERTIFICATE ============================
+\chapter*{Supervisor Certificate}
+\addcontentsline{toc}{chapter}{Supervisor Certificate}
+This is to certify that the Major Project -- II titled \textit{OWASPGuard --- Offline AI-Powered OWASP Top 10 Security Scanner''} submitted by Arush Dubey (SAP ID: 500106703) and Yuvraj Mehra (SAP ID: 500106775) in partial fulfilment of the requirements for the award of the degree of Bachelor of Technology in Computer Science Engineering (Cyber Security \& Digital Forensics) from the University of Petroleum and Energy Studies, Dehradun, is a bonafide record of work carried out under my supervision.
+
+\vspace{3em}
+\noindent
+\textbf{Dr.\ Akashdeep Bhardwaj}\
+Professor, School of Computer Science\
+University of Petroleum and Energy Studies\
+Dehradun, Uttarakhand\[1em]
+Signature: \underline{\hspace{5cm}}\[0.5em]
+Date: \underline{\hspace{5cm}}
+
+%% ============================= ABSTRACT ==============================
+\chapter*{Abstract}
+\addcontentsline{toc}{chapter}{Abstract}
+
+Modern software applications face a growing threat landscape where over 80\% of deployed systems contain at least one exploitable vulnerability. Existing static analysis tools suffer from three fundamental limitations: (1) \textbf{Cloud dependency} --- many commercial scanners transmit source code to remote servers, creating severe data privacy and confidentiality risks for proprietary codebases; (2) \textbf{Black-box detection} --- findings are flagged without explanations of why code is considered vulnerable, making developer remediation difficult; and (3) \textbf{Excessive false positive rates} --- industry studies report false positive rates of 35--40\%, causing alert fatigue and eroding trust in automated security tooling.
+
+\textbf{OWASPGuard} is a fully offline, AI-powered application security analysis platform that addresses all three limitations through a novel multi-methodology detection architecture. The system integrates five complementary detection engines: (i) rule-based SAST using 9 dedicated OWASP Top 10 scanners with 180+ detection patterns; (ii) AST-based taint analysis tracking data flow from user-controlled sources to dangerous sinks; (iii) Software Composition Analysis (SCA) against a 295 MB local OSV database for offline CVE matching; (iv) a dual ML waterfall classifier combining HuggingFace CodeBERT transformers with a LightGBM gradient-boosted model trained on 55 hand-engineered features and 780--50,000 labeled code examples; and (v) a novel 5-agent adversarial AI debate system (\textit{SecurityCouncil}) using locally-deployed Ollama large language models to resolve borderline findings through structured argumentation.
+
+The system architecture follows a 5-tier modular design: Entry Points (CLI, GUI, API, \texttt{\_\_main\_\_}), Application Layer (ScanOrchestrator, RuleEngine, OWASPMapper), Scanning Engine Layer (15 concurrent scanners), AI Validation Layer (ML waterfall, Ollama verifier, SecurityCouncil), and Output Layer (RiskEngine, report generation, database persistence). All components operate entirely offline with no external network dependencies beyond optional NVD API supplementation.
+
+Empirical evaluation against intentionally vulnerable test repositories demonstrates a \textbf{95.8\% overall detection rate} across all 9 implemented OWASP Top 10 categories. The LightGBM classifier achieves 82--88\% accuracy with approximately 1 ms inference latency. Most significantly, the 5-agent SecurityCouncil debate system reduces the false positive rate from 35--40\% (raw scanner output) to \textbf{under 10\%} (post-debate), with the StarCoder2 7B judge achieving 90\% agreement with expert human review on borderline findings.
+
+OWASPGuard demonstrates that adversarial AI debate mechanisms --- adapted from AI safety research --- can be effectively applied to cybersecurity false positive elimination, offering a novel and practically viable approach to building high-precision, privacy-preserving security analysis platforms.
+
+%% ============================= ACKNOWLEDGEMENTS ======================
+\chapter*{Acknowledgements}
+\addcontentsline{toc}{chapter}{Acknowledgements}
+
+We express our sincere gratitude to \textbf{Dr.\ Akashdeep Bhardwaj}, Professor at the School of Computer Science, UPES, for his expert guidance, continuous mentorship, and invaluable feedback throughout the duration of this project. His expertise in cybersecurity and AI systems significantly shaped the direction and quality of this work.
+
+We thank the \textbf{OWASP Foundation} for maintaining the OWASP Top 10 standard, which served as the primary vulnerability taxonomy and detection framework for this project. We also acknowledge the contributions of Google's \textbf{OSV.dev} team for maintaining the open-source vulnerability database that powers OWASPGuard's offline SCA engine.
+
+We are grateful to the open-source communities behind \textbf{FastAPI}, \textbf{LightGBM}, \textbf{HuggingFace Transformers}, \textbf{Ollama}, and \textbf{PyTorch}, whose tools form the technical foundation of this platform.
+
+Finally, we thank our families and colleagues for their moral support and encouragement throughout the development and documentation of this project.
+
+%% ============================= TOC etc. ==============================
+\tableofcontents
+\listoffigures
+\listoftables
+
+\chapter*{List of Abbreviations}
+\addcontentsline{toc}{chapter}{List of Abbreviations}
+\begin{longtable}{p{3.5cm}p{10cm}}
+\toprule
+\textbf{Abbreviation} & \textbf{Full Form}\
+\midrule
+\endhead
+AI & Artificial Intelligence\
+API & Application Programming Interface\
+AST & Abstract Syntax Tree\
+BERT & Bidirectional Encoder Representations from Transformers\
+CI/CD & Continuous Integration / Continuous Delivery\
+CLI & Command Line Interface\
+CORS & Cross-Origin Resource Sharing\
+CSRF & Cross-Site Request Forgery\
+CVE & Common Vulnerabilities and Exposures\
+CVSS & Common Vulnerability Scoring System\
+CWE & Common Weakness Enumeration\
+DAST & Dynamic Application Security Testing\
+FP & False Positive\
+GBM & Gradient Boosting Machine\
+GUI & Graphical User Interface\
+HF & HuggingFace\
+HTML & Hypertext Markup Language\
+IaC & Infrastructure as Code\
+IDOR & Insecure Direct Object Reference\
+JSON & JavaScript Object Notation\
+JWT & JSON Web Token\
+LightGBM & Light Gradient Boosting Machine\
+LLM & Large Language Model\
+NLP & Natural Language Processing\
+NVD & National Vulnerability Database\
+OWASP & Open Worldwide Application Security Project\
+ORM & Object-Relational Mapping\
+OSV & Open Source Vulnerabilities\
+PDF & Portable Document Format\
+PoC & Proof of Concept\
+RBAC & Role-Based Access Control\
+RCE & Remote Code Execution\
+REST & Representational State Transfer\
+SAST & Static Application Security Testing\
+SCA & Software Composition Analysis\
+SQL & Structured Query Language\
+SQLI & SQL Injection\
+SSRF & Server-Side Request Forgery\
+SSTI & Server-Side Template Injection\
+TP & True Positive\
+XSS & Cross-Site Scripting\
+XXE & XML External Entity\
+\bottomrule
+\end{longtable}
+
+\setcounter{page}{1}

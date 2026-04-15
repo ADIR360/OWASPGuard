@@ -20,7 +20,21 @@ IGNORED_DIRS = {
     '__pycache__', 'node_modules', '.venv', 'venv', 'env',
     '.idea', '.vscode', '.vs', '.eclipse',
     'build', 'dist', 'target', 'bin', 'obj',
-    '.pytest_cache', '.mypy_cache', '.tox'
+    '.pytest_cache', '.mypy_cache', '.tox',
+    # ML model directories — contain binary weights, not source code
+    'models',
+}
+
+# Path segments that identify test / fixture / vendor code.
+# Scanners MAY use this to skip files that are unlikely to be production code.
+# NOTE: These are NOT enforced globally — each scanner decides whether to use them.
+TEST_PATH_SEGMENTS = {
+    'test', 'tests', '__tests__', 'spec', 'specs',
+    'fixtures', 'fixture', 'mocks', 'mock',
+    'examples', 'example', 'samples', 'sample',
+    'demo', 'demos',
+    'vendor', 'vendors', 'third_party', 'third-party',
+    'generated', 'gen', 'auto_generated',
 }
 
 # Ignored files
