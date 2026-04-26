@@ -43,23 +43,36 @@ class ComprehensiveScanner:
         return {
             # ── A03: Injection (SQL, Command, Code) ──────────────────────
             'injection': [
-                # SQL Injection — string concat / format in execute()
+                # SQL — string concat / format
                 {'pattern': r'\.execute\s*\([^)]*\+', 'type': 'sql_injection', 'severity': 'HIGH'},
                 {'pattern': r'\.execute\s*\([^)]*%', 'type': 'sql_injection', 'severity': 'HIGH'},
                 {'pattern': r'\.execute\s*\([^)]*\.format\s*\(', 'type': 'sql_injection', 'severity': 'HIGH'},
-                {'pattern': r'cursor\.execute\s*\([^)]*f["\']', 'type': 'sql_injection', 'severity': 'HIGH'},
+                {'pattern': r'cursor\.execute\s*\(\s*f["\']', 'type': 'sql_injection', 'severity': 'CRITICAL'},
+                {'pattern': r'\.execute\s*\(\s*f["\']', 'type': 'sql_injection', 'severity': 'CRITICAL'},
                 {'pattern': r'\.format\s*\([^)]*request\.', 'type': 'sql_injection', 'severity': 'HIGH'},
                 {'pattern': r'f["\'].*\{.*request\.', 'type': 'sql_injection', 'severity': 'HIGH'},
+                # ORM raw / extra() with user input
+                {'pattern': r'\.raw\s*\([^)]*\+', 'type': 'sql_injection', 'severity': 'HIGH'},
+                {'pattern': r'\.extra\s*\(\s*where\s*=.*\+', 'type': 'sql_injection', 'severity': 'HIGH'},
+                {'pattern': r'db\.execute\s*\([^)]*\+', 'type': 'sql_injection', 'severity': 'HIGH'},
+                {'pattern': r'text\s*\([^)]*\+', 'type': 'sql_injection', 'severity': 'MEDIUM'},
 
                 # Command Injection
                 {'pattern': r'os\.system\s*\(', 'type': 'command_injection', 'severity': 'CRITICAL'},
                 {'pattern': r'os\.popen\s*\(', 'type': 'command_injection', 'severity': 'CRITICAL'},
                 {'pattern': r'subprocess\.(call|run|Popen)\s*\([^)]*shell\s*=\s*True', 'type': 'command_injection', 'severity': 'HIGH'},
+                {'pattern': r'subprocess\.check_output\s*\([^)]*shell\s*=\s*True', 'type': 'command_injection', 'severity': 'HIGH'},
 
                 # Code Injection
                 {'pattern': r'\beval\s*\(', 'type': 'code_injection', 'severity': 'CRITICAL'},
                 {'pattern': r'\bexec\s*\(', 'type': 'code_injection', 'severity': 'CRITICAL'},
                 {'pattern': r'__import__\s*\(', 'type': 'code_injection', 'severity': 'HIGH'},
+                {'pattern': r'compile\s*\([^)]*request\.', 'type': 'code_injection', 'severity': 'CRITICAL'},
+
+                # SSTI
+                {'pattern': r'render_template_string\s*\([^)]*request\.', 'type': 'ssti', 'severity': 'CRITICAL'},
+                {'pattern': r'render_template_string\s*\([^)]*\+', 'type': 'ssti', 'severity': 'CRITICAL'},
+                {'pattern': r'jinja2\.Template\s*\([^)]*request\.', 'type': 'ssti', 'severity': 'CRITICAL'},
             ],
 
             # ── A03: XSS ─────────────────────────────────────────────────
@@ -69,31 +82,57 @@ class ComprehensiveScanner:
                 {'pattern': r'document\.write\s*\(', 'type': 'xss', 'severity': 'HIGH'},
                 {'pattern': r'\.html\s*\([^)]*request\.', 'type': 'xss', 'severity': 'HIGH'},
                 {'pattern': r'response\.write\s*\([^)]*request\.', 'type': 'xss', 'severity': 'HIGH'},
+                {'pattern': r'v-html\s*=', 'type': 'xss', 'severity': 'HIGH'},
+                {'pattern': r'dangerouslySetInnerHTML', 'type': 'xss', 'severity': 'HIGH'},
+                {'pattern': r'\$\([^)]+\)\.html\s*\(', 'type': 'xss', 'severity': 'HIGH'},
+                {'pattern': r'\.insertAdjacentHTML\s*\(', 'type': 'xss', 'severity': 'HIGH'},
+                {'pattern': r'\|\s*safe', 'type': 'xss', 'severity': 'MEDIUM'},
             ],
 
             # ── A02: Crypto Failures ──────────────────────────────────────
             'crypto': [
                 {'pattern': r'hashlib\.md5\s*\(', 'type': 'weak_hash', 'severity': 'MEDIUM'},
                 {'pattern': r'hashlib\.sha1\s*\(', 'type': 'weak_hash', 'severity': 'MEDIUM'},
-                {'pattern': r'\bDES\s', 'type': 'weak_encryption', 'severity': 'HIGH'},
-                {'pattern': r'\bRC4\s', 'type': 'weak_encryption', 'severity': 'HIGH'},
+                {'pattern': r'\bDES\s*\.', 'type': 'weak_encryption', 'severity': 'HIGH'},
+                {'pattern': r'\bRC4\b', 'type': 'weak_encryption', 'severity': 'HIGH'},
+                {'pattern': r'Math\.random\s*\(\)', 'type': 'insecure_random', 'severity': 'MEDIUM'},
+                {'pattern': r'random\.random\s*\(\)', 'type': 'insecure_random', 'severity': 'LOW'},
             ],
 
-            # ── A02: Hardcoded Credentials ────────────────────────────────
-            # NOTE: These patterns are high-FP. The _is_hardcoded_secret_fp()
-            # method performs deep context analysis before accepting a match.
+            # ── A02: Hardcoded Credentials (4-layer: regex+taxonomy+entropy+AI) ──
             'hardcoded_credentials': [
-                {'pattern': r'(?:password|passwd|pwd)\s*=\s*["\'][^"\']{4,}["\']', 'type': 'hardcoded_password', 'severity': 'CRITICAL'},
-                {'pattern': r'api[_-]?key\s*=\s*["\'][^"\']+["\']', 'type': 'hardcoded_api_key', 'severity': 'CRITICAL'},
-                {'pattern': r'(?:secret[_-]?key|SECRET_KEY)\s*=\s*["\'][^"\']{4,}["\']', 'type': 'hardcoded_secret', 'severity': 'CRITICAL'},
-                {'pattern': r'(?:auth[_-]?)?token\s*=\s*["\'][^"\']{8,}["\']', 'type': 'hardcoded_token', 'severity': 'CRITICAL'},
-                {'pattern': r'aws[_-]?(?:access[_-]?key|secret)\s*=\s*["\']', 'type': 'hardcoded_aws_key', 'severity': 'CRITICAL'},
+                {'pattern': r'(?:password|passwd|pwd)\s*=\s*["\'][^"\']{4,}["\']',
+                 'type': 'hardcoded_password', 'severity': 'CRITICAL'},
+                {'pattern': r'api[_-]?key\s*=\s*["\'][^"\']+["\']',
+                 'type': 'hardcoded_api_key', 'severity': 'CRITICAL'},
+                {'pattern': r'(?:secret[_-]?key|SECRET_KEY)\s*=\s*["\'][^"\']{4,}["\']',
+                 'type': 'hardcoded_secret', 'severity': 'CRITICAL'},
+                {'pattern': r'(?:auth[_-]?)?token\s*=\s*["\'][^"\']{8,}["\']',
+                 'type': 'hardcoded_token', 'severity': 'CRITICAL'},
+                {'pattern': r'aws[_-]?(?:access[_-]?key|secret)\s*=\s*["\']',
+                 'type': 'hardcoded_aws_key', 'severity': 'CRITICAL'},
+                # Vendor-specific patterns (very precise — low FP)
+                {'pattern': r'AKIA[0-9A-Z]{16}',
+                 'type': 'aws_access_key_id', 'severity': 'CRITICAL'},
+                {'pattern': r'ghp_[A-Za-z0-9]{36}',
+                 'type': 'github_pat', 'severity': 'CRITICAL'},
+                {'pattern': r'sk_live_[A-Za-z0-9]{24,}',
+                 'type': 'stripe_live_key', 'severity': 'CRITICAL'},
+                {'pattern': r'AIza[0-9A-Za-z\-_]{35}',
+                 'type': 'google_api_key', 'severity': 'CRITICAL'},
+                {'pattern': r'eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]+',
+                 'type': 'hardcoded_jwt', 'severity': 'HIGH'},
+                {'pattern': r'(?:private[_-]?key)\s*=\s*["\'][^"\']{16,}["\']',
+                 'type': 'hardcoded_private_key', 'severity': 'CRITICAL'},
             ],
 
             # ── A01: Access Control / Path Traversal ──────────────────────
             'access_control': [
                 {'pattern': r'open\s*\([^)]*\.\./', 'type': 'path_traversal', 'severity': 'HIGH'},
                 {'pattern': r'os\.path\.join\s*\([^)]*request\.', 'type': 'path_traversal', 'severity': 'MEDIUM'},
+                {'pattern': r'send_file\s*\([^)]*request\.', 'type': 'path_traversal', 'severity': 'HIGH'},
+                {'pattern': r'send_from_directory\s*\([^)]*request\.', 'type': 'path_traversal', 'severity': 'HIGH'},
+                {'pattern': r'open\s*\([^)]*request\.', 'type': 'path_traversal', 'severity': 'HIGH'},
             ],
 
             # ── A05: Misconfiguration ─────────────────────────────────────
@@ -101,39 +140,63 @@ class ComprehensiveScanner:
                 {'pattern': r'DEBUG\s*=\s*True', 'type': 'debug_enabled', 'severity': 'MEDIUM'},
                 {'pattern': r'ALLOWED_HOSTS\s*=\s*\[\s*["\']\\*["\']', 'type': 'wildcard_hosts', 'severity': 'HIGH'},
                 {'pattern': r'CORS_ORIGIN_ALLOW_ALL\s*=\s*True', 'type': 'cors_wildcard', 'severity': 'MEDIUM'},
+                {'pattern': r'CORS_ALLOW_ALL_ORIGINS\s*=\s*True', 'type': 'cors_wildcard', 'severity': 'MEDIUM'},
+                {'pattern': r"Access-Control-Allow-Origin.*['\"]\*['\"", 'type': 'cors_wildcard', 'severity': 'MEDIUM'},
             ],
 
             # ── A10: SSRF ─────────────────────────────────────────────────
             'ssrf': [
                 {'pattern': r'requests\.(get|post|put|delete)\s*\([^)]*request\.', 'type': 'ssrf', 'severity': 'HIGH'},
                 {'pattern': r'urllib\.(urlopen|request)\s*\([^)]*request\.', 'type': 'ssrf', 'severity': 'HIGH'},
+                {'pattern': r'httpx\.(get|post|put|delete)\s*\([^)]*request\.', 'type': 'ssrf', 'severity': 'HIGH'},
+                {'pattern': r'aiohttp\.ClientSession\s*\(', 'type': 'ssrf', 'severity': 'MEDIUM'},
+                {'pattern': r'urllib3\.PoolManager', 'type': 'ssrf', 'severity': 'MEDIUM'},
             ],
 
             # ── A08: Deserialization ──────────────────────────────────────
             'deserialization': [
-                {'pattern': r'pickle\.(loads?)\s*\(', 'type': 'unsafe_deserialization', 'severity': 'HIGH'},
-                {'pattern': r'yaml\.load\s*\((?!.*Loader\s*=\s*yaml\.SafeLoader)', 'type': 'unsafe_deserialization', 'severity': 'MEDIUM'},
+                {'pattern': r'pickle\.(loads?)\s*\(', 'type': 'unsafe_deserialization', 'severity': 'CRITICAL'},
+                {'pattern': r'yaml\.load\s*\((?!.*Loader\s*=\s*yaml\.SafeLoader)', 'type': 'unsafe_deserialization', 'severity': 'HIGH'},
+                {'pattern': r'yaml\.unsafe_load\s*\(', 'type': 'unsafe_deserialization', 'severity': 'CRITICAL'},
+                {'pattern': r'dill\.(loads?)\s*\(', 'type': 'unsafe_deserialization', 'severity': 'CRITICAL'},
+                {'pattern': r'jsonpickle\.decode\s*\(', 'type': 'unsafe_deserialization', 'severity': 'CRITICAL'},
+                {'pattern': r'marshal\.loads\s*\(', 'type': 'unsafe_deserialization', 'severity': 'CRITICAL'},
+            ],
+
+            # ── A08: XXE ──────────────────────────────────────────────────
+            'xxe': [
+                {'pattern': r'etree\.parse\s*\(', 'type': 'xxe', 'severity': 'HIGH'},
+                {'pattern': r'lxml\.etree\.parse\s*\(', 'type': 'xxe', 'severity': 'HIGH'},
+                {'pattern': r'xml\.etree\.ElementTree\.parse\s*\(', 'type': 'xxe', 'severity': 'HIGH'},
+                {'pattern': r'ElementTree\s*\(', 'type': 'xxe', 'severity': 'MEDIUM'},
             ],
 
             # ── A09: Logging Failures ─────────────────────────────────────
             'logging': [
                 {'pattern': r'except\s+.*:\s*\n\s*pass', 'type': 'silent_exception', 'severity': 'MEDIUM', 'multiline': True},
+                {'pattern': r'logger\.(debug|info)\s*\([^)]*(password|secret|token|api_key)', 'type': 'sensitive_data_logged', 'severity': 'HIGH'},
+                {'pattern': r'print\s*\([^)]*(password|secret|api_key|private_key)', 'type': 'sensitive_data_logged', 'severity': 'HIGH'},
             ],
 
             # ── A02: Weak SSL ─────────────────────────────────────────────
             'weak_ssl': [
                 {'pattern': r'verify\s*=\s*False', 'type': 'ssl_verification_disabled', 'severity': 'HIGH'},
+                {'pattern': r'ssl\.CERT_NONE', 'type': 'ssl_verification_disabled', 'severity': 'HIGH'},
+                {'pattern': r'check_hostname\s*=\s*False', 'type': 'ssl_verification_disabled', 'severity': 'HIGH'},
             ],
 
             # ── A07: Authentication Failures ──────────────────────────────
-            'insecure_comparison': [
+            'insecure_auth': [
                 {'pattern': r'if\s+.*password\s*==\s*["\']', 'type': 'plaintext_password', 'severity': 'HIGH'},
+                {'pattern': r'verify_signature.*False', 'type': 'jwt_no_verify', 'severity': 'CRITICAL'},
+                {'pattern': r'options.*verify.*False', 'type': 'jwt_no_verify', 'severity': 'CRITICAL'},
+                {'pattern': r'@csrf_exempt', 'type': 'csrf_disabled', 'severity': 'HIGH'},
             ],
 
             # ── A05: Information Disclosure ───────────────────────────────
             'information_disclosure': [
-                {'pattern': r'print\s*\([^)]*(password|secret|api_key|private_key)', 'type': 'info_disclosure', 'severity': 'MEDIUM'},
-                {'pattern': r'logger\.(debug|info)\s*\([^)]*(password|secret)', 'type': 'info_disclosure', 'severity': 'MEDIUM'},
+                {'pattern': r'traceback\.print_exc\s*\(', 'type': 'stack_trace_exposure', 'severity': 'MEDIUM'},
+                {'pattern': r'debug\s*=\s*True.*app\.run', 'type': 'debug_server', 'severity': 'HIGH'},
             ],
         }
     

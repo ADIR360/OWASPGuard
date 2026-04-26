@@ -175,7 +175,14 @@ const streamDeepAnalysis = (authToken, vulnId, onStep, onDone, onError) => {
   const url = `${base}/vulnerabilities/${vulnId}/deep-analyze`
 
   let aborted = false
+  let doneFired = false   // guard: fire onDone exactly once
   const controller = new AbortController()
+
+  const _done = () => {
+    if (doneFired) return
+    doneFired = true
+    onDone && onDone()
+  }
 
   fetch(url, {
     headers: { Authorization: `Bearer ${authToken}` },
@@ -190,7 +197,7 @@ const streamDeepAnalysis = (authToken, vulnId, onStep, onDone, onError) => {
       const pump = () => {
         reader.read().then(({ done, value }) => {
           if (aborted || done) {
-            onDone && onDone()
+            _done()
             return
           }
           buffer += decoder.decode(value, { stream: true })
@@ -204,7 +211,13 @@ const streamDeepAnalysis = (authToken, vulnId, onStep, onDone, onError) => {
             if (!raw) continue
             try {
               const step = JSON.parse(raw)
-              if (step.type === 'done') { onDone && onDone(); return }
+              if (step.type === 'done') {
+                // Cleanly close the connection and signal completion
+                aborted = true
+                controller.abort()
+                _done()
+                return
+              }
               onStep && onStep(step)
             } catch { /* ignore parse error */ }
           }
@@ -216,6 +229,7 @@ const streamDeepAnalysis = (authToken, vulnId, onStep, onDone, onError) => {
       pump()
     })
     .catch((err) => {
+      // AbortError is expected when we close the stream ourselves — not a real error
       if (!aborted) onError && onError(err.message)
     })
 
@@ -227,4 +241,31 @@ const streamDeepAnalysis = (authToken, vulnId, onStep, onDone, onError) => {
   }
 }
 
-export { runScan, getApiBase, downloadPdfReport, connectGitHub, previewGitHubRepos, runExploitAnalysis, getExploitAnalysis, streamDeepAnalysis }
+export { runScan, getApiBase, downloadPdfReport, connectGitHub, previewGitHubRepos, runExploitAnalysis, getExploitAnalysis, streamDeepAnalysis, disconnectGitHub, getGitHubStatus }
+
+/**
+ * Check GitHub integration status.
+ */
+async function getGitHubStatus(authToken) {
+  const base = getApiBase()
+  const res = await fetch(`${base}/github/status`, {
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `Status check failed (${res.status})`)
+  return data
+}
+
+/**
+ * Fully disconnect GitHub — deletes all repos, scans, and findings. No history.
+ */
+async function disconnectGitHub(authToken) {
+  const base = getApiBase()
+  const res = await fetch(`${base}/github/disconnect`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `Disconnect failed (${res.status})`)
+  return data
+}

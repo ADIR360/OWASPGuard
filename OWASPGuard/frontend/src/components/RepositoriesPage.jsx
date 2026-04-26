@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import { useAuth } from './AuthContext'
 import { getApiBase, runScan, connectGitHub } from '../api'
 import { VulnerabilityModal } from './VulnerabilityModal'
+import { useRefreshTick, RefreshIndicator } from './DataRefreshContext'
 
 /* ── SVG Icons ── */
 const RepoIcon = () => (
@@ -63,6 +64,18 @@ export function RepositoriesPage() {
   const [selectedVulnId, setSelectedVulnId] = useState(null)
   const [selectedVulnData, setSelectedVulnData] = useState(null)
 
+  // Repos list filter/sort state
+  const [repoSearch, setRepoSearch] = useState('')
+  const [repoSortField, setRepoSortField] = useState('last_scan')   // last_scan | name | finding_count | scan_count
+  const [repoSortDir, setRepoSortDir] = useState('desc')            // asc | desc
+  const [repoPlatform, setRepoPlatform] = useState('all')           // all | github | local
+
+  // Detail view findings filter state
+  const [findingSearch, setFindingSearch] = useState('')
+  const [findingSeverity, setFindingSeverity] = useState('all')
+  const [findingSortField, setFindingSortField] = useState('severity')
+  const [findingSortDir, setFindingSortDir] = useState('desc')
+
   // Custom scan state
   const [showCustomScan, setShowCustomScan] = useState(false)
   const [customScanUrl, setCustomScanUrl] = useState('')
@@ -74,9 +87,11 @@ export function RepositoriesPage() {
   const [scanResults, setScanResults] = useState(null)
   const scanTimerRef = useRef(null)
 
+  const tick = useRefreshTick()
+
   useEffect(() => {
     fetchRepos()
-  }, [token])
+  }, [token, tick]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Cleanup scan timer on unmount
   useEffect(() => {
@@ -89,8 +104,13 @@ export function RepositoriesPage() {
     setLoading(true)
     setError(null)
     try {
-      const res = await fetch(`${getApiBase()}/repos`, {
-        headers: { Authorization: `Bearer ${token}` },
+      const res = await fetch(`${getApiBase()}/repos?_t=${Date.now()}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Cache-Control': 'no-cache',
+          'Pragma': 'no-cache',
+        },
+        cache: 'no-store',
       })
       if (!res.ok) throw new Error(`Error ${res.status}`)
       const data = await res.json()
@@ -154,8 +174,13 @@ export function RepositoriesPage() {
     setRepoFindings([])
     setRepoSeverity({})
     try {
-      const res = await fetch(`${getApiBase()}/repos/${repo.id}/findings`, {
-        headers: { Authorization: `Bearer ${token}` },
+      const res = await fetch(`${getApiBase()}/repos/${repo.id}/findings?_t=${Date.now()}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Cache-Control': 'no-cache',
+          'Pragma': 'no-cache',
+        },
+        cache: 'no-store',
       })
       if (!res.ok) throw new Error(`Error ${res.status}`)
       const data = await res.json()
@@ -252,6 +277,67 @@ export function RepositoriesPage() {
   }
 
   const isAdminOrDev = user?.role === 'ADMIN' || user?.role === 'DEVELOPER'
+
+  // ── Computed: filtered + sorted repo list ────────────────────────────────
+  const SEV_ORDER = { CRITICAL: 4, HIGH: 3, MEDIUM: 2, LOW: 1, INFO: 0 }
+  const filteredRepos = repos
+    .filter(r => {
+      if (repoPlatform !== 'all' && (r.platform || 'github').toLowerCase() !== repoPlatform) return false
+      if (repoSearch.trim()) {
+        const q = repoSearch.toLowerCase()
+        return (r.name || '').toLowerCase().includes(q)
+      }
+      return true
+    })
+    .sort((a, b) => {
+      let av, bv
+      if (repoSortField === 'name') { av = (a.name || '').toLowerCase(); bv = (b.name || '').toLowerCase() }
+      else if (repoSortField === 'finding_count') { av = a.finding_count ?? 0; bv = b.finding_count ?? 0 }
+      else if (repoSortField === 'scan_count') { av = a.scan_count ?? 0; bv = b.scan_count ?? 0 }
+      else { av = a.last_scan ? new Date(a.last_scan).getTime() : 0; bv = b.last_scan ? new Date(b.last_scan).getTime() : 0 }
+      if (av < bv) return repoSortDir === 'asc' ? -1 : 1
+      if (av > bv) return repoSortDir === 'asc' ? 1 : -1
+      return 0
+    })
+
+  // ── Computed: filtered + sorted detail findings ───────────────────────────
+  const filteredFindings = repoFindings
+    .filter(f => {
+      if (findingSeverity !== 'all' && (f.severity || 'INFO').toUpperCase() !== findingSeverity) return false
+      if (findingSearch.trim()) {
+        const q = findingSearch.toLowerCase()
+        return (f.description || '').toLowerCase().includes(q)
+          || (f.file_path || '').toLowerCase().includes(q)
+          || (f.vuln_type || '').toLowerCase().includes(q)
+      }
+      return true
+    })
+    .sort((a, b) => {
+      let av, bv
+      if (findingSortField === 'severity') {
+        av = SEV_ORDER[(a.severity || 'INFO').toUpperCase()] ?? 0
+        bv = SEV_ORDER[(b.severity || 'INFO').toUpperCase()] ?? 0
+      } else if (findingSortField === 'file') {
+        av = (a.file_path || '').toLowerCase(); bv = (b.file_path || '').toLowerCase()
+      } else {
+        av = a.line_number ?? 0; bv = b.line_number ?? 0
+      }
+      if (av < bv) return findingSortDir === 'asc' ? -1 : 1
+      if (av > bv) return findingSortDir === 'asc' ? 1 : -1
+      return 0
+    })
+
+  const toggleRepoSort = (field) => {
+    if (repoSortField === field) setRepoSortDir(d => d === 'asc' ? 'desc' : 'asc')
+    else { setRepoSortField(field); setRepoSortDir('desc') }
+  }
+  const toggleFindingSort = (field) => {
+    if (findingSortField === field) setFindingSortDir(d => d === 'asc' ? 'desc' : 'asc')
+    else { setFindingSortField(field); setFindingSortDir('desc') }
+  }
+  const sortArrow = (field, active) => active === field ? (
+    (field === repoSortField ? repoSortDir : findingSortDir) === 'asc' ? ' ↑' : ' ↓'
+  ) : ''
 
   // ════════ CUSTOM SCAN RESULTS VIEW ════════
   if (scanResults) {
@@ -395,20 +481,62 @@ export function RepositoriesPage() {
           </div>
         ) : (
           <section className="violations-panel">
+            {/* ── Findings filter toolbar ── */}
+            <div className="repos-toolbar" style={{marginBottom:12}}>
+              <div className="repos-toolbar-left">
+                <div className="repos-search-wrap">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{position:'absolute',left:10,top:'50%',transform:'translateY(-50%)',opacity:0.45,pointerEvents:'none'}}><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                  <input className="repos-search-input" type="text" placeholder="Search findings…"
+                    value={findingSearch} onChange={e => setFindingSearch(e.target.value)} />
+                </div>
+                <div className="repos-sev-pills">
+                  {['all','CRITICAL','HIGH','MEDIUM','LOW'].map(s => (
+                    <button key={s}
+                      className={`repos-sev-pill${findingSeverity === s ? ' active' : ''}${s !== 'all' ? ` sev-${s.toLowerCase()}` : ''}`}
+                      onClick={() => setFindingSeverity(s)}>
+                      {s === 'all' ? 'All' : s}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="repos-toolbar-right">
+                <span className="repos-result-count">{filteredFindings.length} of {repoFindings.length} findings</span>
+                <div className="repos-sort-group">
+                  <span className="repos-sort-label">Sort</span>
+                  {[{field:'severity',label:'Severity'},{field:'file',label:'File'},{field:'line',label:'Line'}].map(({field,label}) => (
+                    <button key={field} className={`repos-sort-btn${findingSortField===field?' active':''}`}
+                      onClick={() => toggleFindingSort(field)}>
+                      {label}{findingSortField===field?(findingSortDir==='asc'?' ↑':' ↓'):''}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
             <div className="table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>Severity</th>
+                    <th style={{cursor:'pointer'}} onClick={() => toggleFindingSort('severity')}>
+                      Severity{findingSortField==='severity'?(findingSortDir==='asc'?' ↑':' ↓'):''}
+                    </th>
                     <th>Type</th>
-                    <th>File</th>
-                    <th>Line</th>
+                    <th style={{cursor:'pointer'}} onClick={() => toggleFindingSort('file')}>
+                      File{findingSortField==='file'?(findingSortDir==='asc'?' ↑':' ↓'):''}
+                    </th>
+                    <th style={{cursor:'pointer'}} onClick={() => toggleFindingSort('line')}>
+                      Line{findingSortField==='line'?(findingSortDir==='asc'?' ↑':' ↓'):''}
+                    </th>
                     <th>Description</th>
                     <th></th>
                   </tr>
                 </thead>
                 <tbody>
-                  {repoFindings.map((f, i) => (
+                  {filteredFindings.length === 0 ? (
+                    <tr><td colSpan={6} style={{textAlign:'center',padding:'32px',color:'var(--text-muted)'}}>
+                      No findings match your filters
+                    </td></tr>
+                  ) : filteredFindings.map((f, i) => (
                     <tr key={f.id || i} className="clickable-row" onClick={() => handleFindingClick(f)}>
                       <td>
                         <span className={`badge severity-${(f.severity || 'info').toLowerCase()}`}>
@@ -416,13 +544,11 @@ export function RepositoriesPage() {
                         </span>
                       </td>
                       <td>{f.scan_type || f.owasp_category || 'N/A'}</td>
-                      <td className="file-cell">
-                        {(f.file_path || '').split(/[/\\]/).pop() || 'N/A'}
-                      </td>
+                      <td className="file-cell">{(f.file_path || '').split(/[/\\]/).pop() || 'N/A'}</td>
                       <td>{f.line_number ?? 'N/A'}</td>
                       <td className="desc-cell">
                         {((f.description || '').length > 80
-                          ? (f.description || '').slice(0, 80) + '\u2026'
+                          ? (f.description || '').slice(0, 80) + '…'
                           : f.description || 'N/A')}
                       </td>
                       <td className="arrow-cell">&rarr;</td>
@@ -433,6 +559,7 @@ export function RepositoriesPage() {
             </div>
           </section>
         )}
+
 
         {selectedVulnId && (
           <VulnerabilityModal vulnId={selectedVulnId} onClose={() => setSelectedVulnId(null)} />
@@ -453,6 +580,7 @@ export function RepositoriesPage() {
           <p className="repos-subtitle">Manage and monitor your connected repositories</p>
         </div>
         <div className="repos-header-actions">
+          <RefreshIndicator loading={loading} />
           {isAdminOrDev && (
             <>
               <button className="repos-connect-btn" onClick={() => { setShowConnectForm(!showConnectForm); setShowAddForm(false); setShowCustomScan(false) }}>
@@ -603,42 +731,94 @@ export function RepositoriesPage() {
           <p>Connect your GitHub account or add a repository to start scanning</p>
         </div>
       ) : (
-        <div className="repos-grid">
-          {repos.map(repo => {
-            const repoName = repo.name || 'Unknown'
-            const shortName = repoName.includes('/') ? repoName.split('/').pop() : repoName
-
-            return (
-              <div key={repo.id} className="repo-card" onClick={() => handleRepoClick(repo)} style={{ cursor: 'pointer' }}>
-                <div className="repo-card-header">
-                  <div className="repo-card-icon">
-                    <RepoIcon />
-                  </div>
-                  <h3 className="repo-card-name">{shortName}</h3>
-                </div>
-
-                <div className="repo-card-meta">
-                  <div className="repo-meta-item">
-                    <span className="repo-meta-label">Last Scan</span>
-                    <span className="repo-meta-value">{formatDate(repo.last_scan)}</span>
-                  </div>
-                  <div className="repo-meta-item">
-                    <span className="repo-meta-label">Findings</span>
-                    <span className="repo-meta-value">{repo.finding_count ?? 0}</span>
-                  </div>
-                </div>
-
-                <div className="repo-card-footer">
-                  <span className="repo-meta-label">Scans: {repo.scan_count ?? 0}</span>
-                  <label className="repo-autoscan" onClick={e => e.stopPropagation()}>
-                    <input type="checkbox" defaultChecked={repo.active !== false} />
-                    <span>Auto-Scan</span>
-                  </label>
-                </div>
+        <>
+          {/* ── Filter / Sort Toolbar ── */}
+          <div className="repos-toolbar">
+            <div className="repos-toolbar-left">
+              <div className="repos-search-wrap">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{position:'absolute',left:10,top:'50%',transform:'translateY(-50%)',opacity:0.45,pointerEvents:'none'}}><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input className="repos-search-input" type="text" placeholder="Search repositories…"
+                  value={repoSearch} onChange={e => setRepoSearch(e.target.value)} />
               </div>
-            )
-          })}
-        </div>
+              <select className="repos-filter-select" value={repoPlatform} onChange={e => setRepoPlatform(e.target.value)}>
+                <option value="all">All Platforms</option>
+                <option value="github">GitHub</option>
+                <option value="local">Local</option>
+              </select>
+            </div>
+            <div className="repos-toolbar-right">
+              <span className="repos-result-count">{filteredRepos.length} of {repos.length} repos</span>
+              <div className="repos-sort-group">
+                <span className="repos-sort-label">Sort by</span>
+                {[
+                  { field: 'last_scan', label: 'Last Scan' },
+                  { field: 'name', label: 'Name' },
+                  { field: 'finding_count', label: 'Findings' },
+                  { field: 'scan_count', label: 'Scans' },
+                ].map(({ field, label }) => (
+                  <button key={field}
+                    className={`repos-sort-btn${repoSortField === field ? ' active' : ''}`}
+                    onClick={() => toggleRepoSort(field)}>
+                    {label}{repoSortField === field ? (repoSortDir === 'asc' ? ' ↑' : ' ↓') : ''}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {filteredRepos.length === 0 ? (
+            <div className="repos-empty" style={{marginTop:32}}>
+              <h3>No repositories match your filters</h3>
+              <p>Try a different search term or clear filters</p>
+              <button className="repos-cancel-btn" style={{marginTop:12}} onClick={() => { setRepoSearch(''); setRepoPlatform('all') }}>Clear Filters</button>
+            </div>
+          ) : (
+            <div className="repos-grid">
+              {filteredRepos.map(repo => {
+                const repoName = repo.name || 'Unknown'
+                const [owner, shortName] = repoName.includes('/') ? repoName.split('/', 2) : ['', repoName]
+                const totalFindings = repo.finding_count ?? 0
+                const riskLevel = totalFindings === 0 ? 'clean' : totalFindings < 5 ? 'low' : totalFindings < 20 ? 'medium' : 'high'
+                const riskColors = { clean: '#48bb78', low: '#ecc94b', medium: '#ed8936', high: '#fc8181' }
+                const platform = (repo.platform || 'github').toLowerCase()
+                return (
+                  <div key={repo.id} className="repo-card" onClick={() => handleRepoClick(repo)} style={{ cursor: 'pointer' }}>
+                    <div className="repo-card-header">
+                      <div className="repo-card-icon"><RepoIcon /></div>
+                      <div style={{flex:1,minWidth:0}}>
+                        {owner && <span className="repo-card-owner">{owner} /</span>}
+                        <h3 className="repo-card-name">{shortName}</h3>
+                      </div>
+                      <span className={`repo-platform-badge repo-platform-${platform}`}>{platform === 'github' ? 'GitHub' : platform}</span>
+                    </div>
+                    <div className="repo-card-meta">
+                      <div className="repo-meta-item">
+                        <span className="repo-meta-label">Last Scan</span>
+                        <span className="repo-meta-value">{formatDate(repo.last_scan)}</span>
+                      </div>
+                      <div className="repo-meta-item">
+                        <span className="repo-meta-label">Scans</span>
+                        <span className="repo-meta-value">{repo.scan_count ?? 0}</span>
+                      </div>
+                    </div>
+                    <div className="repo-card-footer">
+                      <div className="repo-risk-row">
+                        <span className="repo-meta-label">Findings</span>
+                        <span className="repo-risk-pill" style={{background: riskColors[riskLevel] + '22', color: riskColors[riskLevel], border: `1px solid ${riskColors[riskLevel]}44`}}>
+                          {totalFindings === 0 ? '✓ Clean' : `${totalFindings} issue${totalFindings !== 1 ? 's' : ''}`}
+                        </span>
+                      </div>
+                      <label className="repo-autoscan" onClick={e => e.stopPropagation()}>
+                        <input type="checkbox" defaultChecked={repo.active !== false} />
+                        <span>Auto-Scan</span>
+                      </label>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </>
       )}
     </div>
   )

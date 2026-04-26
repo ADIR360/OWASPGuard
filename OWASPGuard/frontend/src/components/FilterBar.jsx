@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { getApiBase } from '../api'
 import { useAuth } from './AuthContext'
+import { useRefreshTick } from './DataRefreshContext'
 
 const SEV_COLORS = {
   CRITICAL: { bg: 'rgba(239,68,68,0.18)', color: '#fca5a5', dot: '#ef4444' },
@@ -22,23 +23,29 @@ function useDebounce(value, delay) {
 
 export function FilterBar({ filters, onChange, resultCount, loading }) {
   const { token } = useAuth()
+  const tick = useRefreshTick()   // refresh filter options when global tick fires
   const [meta, setMeta] = useState({ severities: [], owasp_categories: [], scan_types: [], repos: [] })
   const [metaLoading, setMetaLoading] = useState(true)
   const [searchInput, setSearchInput] = useState(filters.search || '')
   const debouncedSearch = useDebounce(searchInput, 300)
   const searchRef = useRef(null)
 
-  // Load filter metadata once
+  // Reload filter metadata on mount AND whenever a new scan completes (tick)
   useEffect(() => {
     if (!token) return
     setMetaLoading(true)
-    fetch(`${getApiBase()}/dashboard/filter-meta`, {
-      headers: { Authorization: `Bearer ${token}` },
+    fetch(`${getApiBase()}/dashboard/filter-meta?_t=${Date.now()}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Cache-Control': 'no-cache',
+        'Pragma': 'no-cache',
+      },
+      cache: 'no-store',
     })
       .then(r => r.ok ? r.json() : Promise.reject())
       .then(data => { setMeta(data); setMetaLoading(false) })
       .catch(() => setMetaLoading(false))
-  }, [token])
+  }, [token, tick])
 
   // Sync debounced search → parent
   useEffect(() => {

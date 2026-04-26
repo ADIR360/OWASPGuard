@@ -13,14 +13,21 @@ import { ScansPage } from './components/ScansPage'
 import { RepositoriesPage } from './components/RepositoriesPage'
 import { AnalyticsPage } from './components/AnalyticsPage'
 import { useAuth } from './components/AuthContext'
+import { useManualRefresh, RefreshIndicator } from './components/DataRefreshContext'
 import { runScan, getApiBase, downloadPdfReport } from './api'
 
-/* Filter: exclude FPs >60% AI confidence, unverified low-ML, FIXED/IGNORED */
+/* Filter: exclude AI-confirmed FPs >60% confidence, FIXED/IGNORED status.
+   ML confidence filter is intentionally very permissive (< 0.05 only) to match
+   the server-side _fp_base_query threshold — most scanners don't produce meaningful
+   ml_confidence so we never filter on it unless it's essentially zero-noise. */
 function filterFalsePositives(findings) {
   return findings.filter(f => {
     if (f.status === 'FIXED' || f.status === 'IGNORED') return false
+    // Exclude AI-confirmed false positives above 60% confidence
     if (f.ai_verdict === 'FALSE_POSITIVE' && f.ai_confidence != null && f.ai_confidence > 0.60) return false
-    if (!f.ai_verdict && f.ml_confidence != null && f.ml_confidence < 0.40) return false
+    // Only exclude unverified findings if ML confidence is truly near-zero AND non-zero
+    // (ml_confidence = 0.0 means "not scored", not "bad finding")
+    if (!f.ai_verdict && f.ml_confidence != null && f.ml_confidence > 0 && f.ml_confidence < 0.05) return false
     return true
   })
 }
@@ -53,15 +60,20 @@ function Dashboard() {
   const [categorized, setCategorized] = useState({})
   const [exporting, setExporting] = useState(false)
   const abortRef = useRef(null)
+  // fetchSeq: increment to trigger a re-fetch without mutating filters
+  const [fetchSeq, setFetchSeq] = useState(0)
+
+  // Global refresh tick (5-min auto-poll + manual)
+  const { tick, refresh: globalRefresh } = useManualRefresh()
 
   // Check API health once
   useEffect(() => {
-    fetch(`${getApiBase()}/health`)
+    fetch(`${getApiBase()}/health`, { cache: 'no-store' })
       .then(r => r.ok ? setApiConnected(true) : setApiConnected(false))
       .catch(() => setApiConnected(false))
   }, [])
 
-  // Fetch findings + stats whenever filters or token change
+  // Re-fetch on fetchSeq change (triggered by filter changes, tick, or manual refresh)
   useEffect(() => {
     if (!token) return
     if (abortRef.current) abortRef.current.abort()
@@ -71,11 +83,15 @@ function Dashboard() {
     setFilterLoading(true)
     const qs = buildFilterQuery(filters)
     const base = getApiBase()
-    const headers = { Authorization: `Bearer ${token}` }
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      'Cache-Control': 'no-cache',
+      'Pragma': 'no-cache',
+    }
 
     Promise.all([
-      fetch(`${base}/dashboard/findings?${qs}`, { headers, signal: ctrl.signal }),
-      fetch(`${base}/stats`, { headers, signal: ctrl.signal }),
+      fetch(`${base}/dashboard/findings?${qs}&_t=${Date.now()}`, { headers, signal: ctrl.signal, cache: 'no-store' }),
+      fetch(`${base}/stats?_t=${Date.now()}`, { headers, signal: ctrl.signal, cache: 'no-store' }),
     ])
       .then(async ([r1, r2]) => {
         const data = r1.ok ? await r1.json() : {}
@@ -87,14 +103,21 @@ function Dashboard() {
           if (!data.severity_summary && statsData.by_severity) setSeveritySummary(statsData.by_severity)
         }
       })
-      .catch(err => { if (err.name !== 'AbortError') console.error(err) })
+      .catch(err => { if (err.name !== 'AbortError') console.error('[Dashboard] fetch error:', err) })
       .finally(() => setFilterLoading(false))
-  }, [token, filters])
+
+    return () => ctrl.abort()
+  }, [token, filters, fetchSeq])  // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Trigger re-fetch on global tick (auto-poll or manual refresh button)
+  useEffect(() => {
+    setFetchSeq(s => s + 1)
+  }, [tick])
 
   const refreshDashboard = useCallback(() => {
-    // mutate filters object identity → triggers the effect above
-    setFilters(f => ({ ...f }))
-  }, [])
+    globalRefresh()          // bumps global tick → ScansPage + ReposPage also re-fetch
+    setFetchSeq(s => s + 1) // immediately re-fetch dashboard without waiting for tick
+  }, [globalRefresh])
 
   const handleScan = useCallback(async (options) => {
     setLoading(true)
@@ -134,6 +157,7 @@ function Dashboard() {
           <span className="dashboard-subtitle">OWASPGuard</span>
         </div>
         <div className="dashboard-title-actions">
+          <RefreshIndicator loading={filterLoading} />
           <div className="user-chip">
             <span className="user-avatar">{user?.username?.[0]?.toUpperCase() || '?'}</span>
             <span className="user-name">{user?.username}</span>

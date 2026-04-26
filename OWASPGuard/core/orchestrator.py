@@ -24,6 +24,14 @@ except ImportError:
     TAINT_AVAILABLE = False
     run_taint_analysis = None
 
+# Try to import cross-file taint engine
+try:
+    from scanners.cross_file_taint import run_cross_file_taint
+    CROSS_FILE_TAINT_AVAILABLE = True
+except ImportError:
+    CROSS_FILE_TAINT_AVAILABLE = False
+    run_cross_file_taint = None
+
 # Try to import entropy scanner
 try:
     from scanners.entropy_scanner import EntropyScanner
@@ -238,6 +246,10 @@ class ScanOrchestrator:
         print(f"[*] Starting scan of {self.project_path}")
         print(f"[*] Languages: {', '.join(self.languages)}")
         
+        # Phase 0: Cross-file taint analysis (project-wide data flow)
+        print("\n[*] Phase 0: Cross-File Taint Analysis")
+        self._run_cross_file_taint_scan()
+        
         # Phase 1: SAST Scanning
         print("\n[*] Phase 1: Static Code Analysis (SAST)")
         self._run_sast_scan()
@@ -390,7 +402,7 @@ class ScanOrchestrator:
                         except Exception as e:
                             print(f"[!] OWASP {category} scanner error on {file_path.name}: {e}")
 
-            # ML-based scoring — uses ±10-line context window
+            # ML-based scoring — uses ±25-line context window
             if self.ml_classifier and findings:
                 try:
                     with open(file_path, 'r', encoding='utf-8', errors='ignore') as _f:
@@ -401,8 +413,8 @@ class ScanOrchestrator:
                 for finding in findings:
                     line_num = finding.get('line_number', 0)
                     if line_num and file_lines:
-                        start = max(0, line_num - 11)
-                        end   = min(len(file_lines), line_num + 10)
+                        start = max(0, line_num - 26)
+                        end   = min(len(file_lines), line_num + 25)
                         code_snippet = ''.join(file_lines[start:end])
                     else:
                         code_snippet = finding.get('line_content', '')
@@ -418,6 +430,8 @@ class ScanOrchestrator:
                             },
                         )
                         finding['ml_confidence'] = round(float(confidence), 4)
+                        # Attach the 25-line context window to the finding for AI use
+                        finding['context_window'] = code_snippet
                     except Exception:
                         continue
 
@@ -802,3 +816,17 @@ class ScanOrchestrator:
         except Exception as exc:
             print(f"[!] IaC scan error: {exc}")
 
+    def _run_cross_file_taint_scan(self):
+        """Phase 0: Run project-wide cross-file taint analysis."""
+        if not CROSS_FILE_TAINT_AVAILABLE or run_cross_file_taint is None:
+            print("[!] Cross-file taint engine not available")
+            return
+        try:
+            xfile_findings = run_cross_file_taint(self.project_path, max_files=150)
+            if xfile_findings:
+                self.findings.extend(xfile_findings)
+                print(f"[+] Cross-file taint: {len(xfile_findings)} cross-module data-flow issues found")
+            else:
+                print("[+] Cross-file taint: No cross-module vulnerabilities found")
+        except Exception as exc:
+            print(f"[!] Cross-file taint scan error: {exc}")

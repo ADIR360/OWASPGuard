@@ -29,27 +29,42 @@ class TaintAnalyzer(ast.NodeVisitor):
     TAINT_SOURCES = {
         'request.GET', 'request.POST', 'request.COOKIES', 'request.FILES',
         'request.args', 'request.form', 'request.json', 'request.data',
+        'request.get_json', 'request.values', 'request.stream', 'request.headers',
         'input', 'raw_input', 'sys.argv', 'os.environ',
         'file.read', 'open', 'urllib.request',
         'flask.request', 'django.request',
+        # FastAPI
+        'Query', 'Form', 'Body', 'File', 'Header', 'Cookie', 'Path',
+        # WebSocket / GraphQL
+        'websocket.receive', 'websocket.receive_text', 'websocket.receive_json',
+        'info.context', 'root_value',
     }
     
     # Dangerous sinks
     SINKS = {
-        'sql_injection': {'execute', 'executemany', 'raw', 'cursor.execute'},
-        'command_injection': {'system', 'popen', 'subprocess.call', 'os.system', 'eval', 'exec'},
-        'xss': {'render_template_string', 'send', 'jsonify', 'Response'},
-        'path_traversal': {'open', 'file', 'os.path.join', 'pathlib.Path'},
-        'ssrf': {'requests.get', 'requests.post', 'urllib.request.urlopen'},
+        'sql_injection':          {'execute', 'executemany', 'raw', 'cursor.execute', 'extra'},
+        'command_injection':      {'system', 'popen', 'subprocess.call', 'os.system', 'eval', 'exec',
+                                   'check_output', 'check_call', 'Popen'},
+        'xss':                    {'render_template_string', 'send', 'jsonify', 'Response',
+                                   'innerHTML', 'document.write', 'insertAdjacentHTML'},
+        'path_traversal':         {'open', 'file', 'os.path.join', 'pathlib.Path',
+                                   'send_file', 'send_from_directory'},
+        'ssrf':                   {'requests.get', 'requests.post', 'requests.put',
+                                   'urllib.request.urlopen', 'httpx.get', 'httpx.post',
+                                   'aiohttp.ClientSession', 'urllib3.PoolManager'},
+        'unsafe_deserialization': {'pickle.loads', 'pickle.load', 'yaml.load',
+                                   'dill.loads', 'jsonpickle.decode', 'marshal.loads'},
     }
     
     # Sanitization functions
     SANITIZERS = {
-        'sql_injection': {'escape', 'quote', 'parameterize', 'escape_string'},
-        'command_injection': {'shlex.quote', 'pipes.quote'},
-        'xss': {'escape', 'Markup', 'bleach.clean', 'html.escape'},
-        'path_traversal': {'os.path.abspath', 'os.path.normpath', 'secure_filename'},
-        'ssrf': {'urlparse', 'validate_url'},
+        'sql_injection':          {'escape', 'quote', 'parameterize', 'escape_string'},
+        'command_injection':      {'shlex.quote', 'pipes.quote'},
+        'xss':                    {'escape', 'Markup', 'bleach.clean', 'html.escape', 'DOMPurify'},
+        'path_traversal':         {'os.path.abspath', 'os.path.normpath', 'secure_filename',
+                                   'os.path.basename', 'os.path.realpath'},
+        'ssrf':                   {'urlparse', 'validate_url', 'urlsplit'},
+        'unsafe_deserialization': {'json.loads', 'yaml.safe_load'},
     }
     
     def __init__(self, source_code: str, filename: str):
@@ -124,7 +139,7 @@ class TaintAnalyzer(ast.NodeVisitor):
         self.generic_visit(node)
     
     def visit_Call(self, node: ast.Call):
-        """Check for tainted data flowing into dangerous sinks"""
+        """Check for tainted data flowing into dangerous sinks."""
         func_name = self._get_function_name(node.func)
         
         # Check if this is a dangerous sink
@@ -135,13 +150,27 @@ class TaintAnalyzer(ast.NodeVisitor):
                 break
         
         if vuln_type:
-            # Check if arguments are tainted
+            # Check if arguments are tainted (direct or through f-strings)
             for arg in node.args:
+                arg_tainted = False
                 if isinstance(arg, ast.Name) and arg.id in self.tainted_vars:
-                    tainted_var = self.tainted_vars[arg.id]
-                    
-                    # Check if sanitized
-                    if not self._is_sanitized(arg.id, vuln_type):
+                    arg_tainted = True
+                elif isinstance(arg, ast.JoinedStr):  # f-string
+                    # Check if any Name in the f-string is tainted
+                    for sub in ast.walk(arg):
+                        if isinstance(sub, ast.Name) and sub.id in self.tainted_vars:
+                            arg_tainted = True
+                            break
+                elif isinstance(arg, ast.BinOp):  # string concat
+                    for sub in ast.walk(arg):
+                        if isinstance(sub, ast.Name) and sub.id in self.tainted_vars:
+                            arg_tainted = True
+                            break
+
+                if arg_tainted:
+                    arg_id = arg.id if isinstance(arg, ast.Name) else "<expr>"
+                    tainted_var = self.tainted_vars.get(arg_id)
+                    if tainted_var and not self._is_sanitized(arg_id, vuln_type):
                         self.findings.append({
                             'rule_id': f'TAINT-{vuln_type}-{node.lineno}',
                             'line_number': node.lineno,
@@ -151,15 +180,16 @@ class TaintAnalyzer(ast.NodeVisitor):
                             'severity': 'HIGH',
                             'owasp_category': self._map_to_owasp(vuln_type),
                             'description': f'Tainted data from {tainted_var.source} flows into {func_name}',
-                            'recommendation': f'Sanitize {arg.id} before using in {func_name}',
+                            'recommendation': f'Sanitize {arg_id} before using in {func_name}',
                             'confidence': 'high',
                             'exploitability': 'high',
                             'scan_type': 'TAINT',
-                            'variable': arg.id,
+                            'variable': arg_id,
                             'source_line': tainted_var.line,
                             'sink': func_name,
-                            'data_flow': self._construct_data_flow(arg.id)
+                            'data_flow': self._construct_data_flow(arg_id)
                         })
+                    break  # one finding per call
         
         # Check if this is a sanitization function
         sanitizer_type = None
@@ -239,11 +269,12 @@ class TaintAnalyzer(ast.NodeVisitor):
     def _map_to_owasp(self, vuln_type: str) -> str:
         """Map vulnerability type to OWASP category"""
         mapping = {
-            'sql_injection': 'A03',
-            'command_injection': 'A03',
-            'xss': 'A03',
-            'path_traversal': 'A01',
-            'ssrf': 'A10',
+            'sql_injection':          'A03',
+            'command_injection':      'A03',
+            'xss':                    'A03',
+            'path_traversal':         'A01',
+            'ssrf':                   'A10',
+            'unsafe_deserialization': 'A08',
         }
         return mapping.get(vuln_type, 'A03')
 
