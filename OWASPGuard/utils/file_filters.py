@@ -39,7 +39,14 @@ TEST_PATH_SEGMENTS = {
 
 # Ignored files
 IGNORED_FILES = {
-    '.DS_Store', 'Thumbs.db', '.gitignore', '.gitattributes'
+    '.DS_Store', 'Thumbs.db', '.gitignore', '.gitattributes',
+    # Lock / manifest files — auto-generated, contain base64 hashes that
+    # accidentally match cipher names (RC2, DES, RC4) and secret patterns.
+    'package-lock.json', 'yarn.lock', 'npm-shrinkwrap.json', 'shrinkwrap.json',
+    'package-lock.v2.json', 'pnpm-lock.yaml',
+    'Pipfile.lock', 'pipfile.lock', 'poetry.lock',
+    'Gemfile.lock', 'gemfile.lock', 'composer.lock',
+    'Cargo.lock', 'cargo.lock', 'pubspec.lock', 'go.sum',
 }
 
 # Allowed extensions by language

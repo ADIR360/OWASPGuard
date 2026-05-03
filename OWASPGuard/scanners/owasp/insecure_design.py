@@ -34,43 +34,58 @@ class InsecureDesignScanner:
         return findings
     
     def _check_missing_validation(self, content: str, file_path: Path) -> List[Dict]:
-        """Check for missing input validation"""
+        """Check for user input flowing directly into dangerous sinks without validation.
+
+        NOTE: We deliberately do NOT flag every request.GET[] access — that
+        would produce thousands of FPs (every web endpoint reads request data).
+        Instead we only flag when user input flows DIRECTLY into a dangerous
+        sink (SQL, file, OS command, eval) without any intermediate call.
+        """
         findings = []
-        
-        # Pattern: User input used without validation
-        patterns = [
-            r'request\.(GET|POST|args|form)\[[^]]+\]',
-            r'request\.(json|data)',
-            r'input\s*\(',
+
+        # Dangerous sinks that should never receive raw user input
+        sink_patterns = [
+            # SQL with user input concat
+            r'\.execute\s*\([^)]*request\.(?:GET|POST|args|form|json)',
+            r'\.execute\s*\([^)]*\+\s*request\.',
+            # OS command with user input
+            r'os\.system\s*\([^)]*request\.',
+            r'subprocess\.[a-z]+\s*\([^)]*request\.',
+            # File access with user input path (no sanitization)
+            r'open\s*\([^)]*request\.(?:GET|POST|args|form)',
         ]
-        
+
         lines = content.split('\n')
-        
+
         for i, line in enumerate(lines):
-            for pattern in patterns:
+            stripped = line.strip()
+            if stripped.startswith('#') or stripped.startswith('//'):
+                continue
+            for pattern in sink_patterns:
                 if re.search(pattern, line):
-                    # Check if validated nearby
+                    # Check for validation in surrounding context
                     context = '\n'.join(lines[max(0, i-5):min(i+5, len(lines))])
                     has_validation = any(val in context for val in [
-                        'validate', 'sanitize', 'check', 'verify', 'is_valid'
+                        'validate', 'sanitize', 'check', 'verify', 'is_valid',
+                        'escape', 'quote', 'encode', 'filter',
                     ])
-                    
                     if not has_validation:
                         findings.append({
-                            'rule_id': f'A04-VALID-{i}-{hash(line) % 10000}',
+                            'rule_id': f'A04-VALID-{i}-{abs(hash(line)) % 10000}',
                             'type': 'missing_validation',
                             'severity': 'MEDIUM',
                             'line_number': i + 1,
-                            'line_content': line.strip(),
+                            'line_content': stripped,
                             'file_path': str(file_path),
                             'owasp_category': 'A04',
                             'owasp_category_full': 'A04:2021 - Insecure Design',
-                            'description': 'User input used without validation',
-                            'confidence': 0.7,
-                            'recommendation': 'Add input validation before using user data',
+                            'description': 'User input flows directly into a dangerous sink without validation',
+                            'confidence': 0.75,
+                            'recommendation': 'Validate and sanitize input before using in SQL/OS/file operations',
                             'scan_type': 'SAST'
                         })
-        
+                    break  # one finding per line
+
         return findings
     
     def _check_insecure_defaults(self, content: str, file_path: Path) -> List[Dict]:
@@ -108,71 +123,54 @@ class InsecureDesignScanner:
         return findings
     
     def _check_missing_security_headers(self, content: str, file_path: Path) -> List[Dict]:
-        """Check for missing security headers"""
-        findings = []
-        
-        # Pattern: Missing security headers in response
-        if 'Response(' in content or 'HttpResponse(' in content:
-            lines = content.split('\n')
-            for i, line in enumerate(lines):
-                if 'Response(' in line or 'HttpResponse(' in line:
-                    # Check for security headers
-                    context = '\n'.join(lines[i:min(i+10, len(lines))])
-                    has_security_headers = any(header in context for header in [
-                        'X-Content-Type-Options',
-                        'X-Frame-Options',
-                        'Content-Security-Policy',
-                        'Strict-Transport-Security'
-                    ])
-                    
-                    if not has_security_headers:
-                        findings.append({
-                            'rule_id': f'A04-HEADER-{i}-{hash(line) % 10000}',
-                            'type': 'missing_security_headers',
-                            'severity': 'MEDIUM',
-                            'line_number': i + 1,
-                            'line_content': line.strip(),
-                            'file_path': str(file_path),
-                            'owasp_category': 'A04',
-                            'owasp_category_full': 'A04:2021 - Insecure Design',
-                            'description': 'Missing security headers in HTTP response',
-                            'confidence': 0.7,
-                            'recommendation': 'Add security headers (CSP, X-Frame-Options, etc.)',
-                            'scan_type': 'SAST'
-                        })
-        
-        return findings
+        """Security headers check — disabled.
+
+        Security headers (CSP, X-Frame-Options, HSTS) are almost always set
+        globally in middleware or WSGI/ASGI configuration, NOT in individual
+        view functions. Checking within 10 lines of each Response() call
+        produces near-100% false positives for any framework (Django, Flask,
+        FastAPI) that uses middleware for header injection.
+
+        Instead, check for explicit security header presence in config files.
+        """
+        return []
     
     def _check_insecure_error_handling(self, content: str, file_path: Path) -> List[Dict]:
-        """Check for insecure error handling"""
+        """Check for insecure error handling that exposes sensitive information."""
         findings = []
-        
-        # Pattern: Exposing sensitive information in errors
+
+        # Only flag genuine stack-trace / traceback exposure patterns.
+        # The previous patterns (raise Error(request.), return error request.)
+        # fired on perfectly normal error handling code.
         patterns = [
-            r'raise\s+\w+Error\([^)]*request\.',
+            r'traceback\.print_exc\s*\(',
+            r'traceback\.format_exc\s*\(.*(?:response|return|print|log\.info)',
             r'print\s*\([^)]*traceback',
-            r'return\s+.*error.*request\.',
         ]
-        
+
         lines = content.split('\n')
-        
+
         for i, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith('#') or stripped.startswith('//'):
+                continue
             for pattern in patterns:
                 if re.search(pattern, line):
                     findings.append({
-                        'rule_id': f'A04-ERROR-{i}-{hash(line) % 10000}',
+                        'rule_id': f'A04-ERROR-{i}-{abs(hash(line)) % 10000}',
                         'type': 'insecure_error_handling',
                         'severity': 'MEDIUM',
                         'line_number': i + 1,
-                        'line_content': line.strip(),
+                        'line_content': stripped,
                         'file_path': str(file_path),
                         'owasp_category': 'A04',
                         'owasp_category_full': 'A04:2021 - Insecure Design',
-                        'description': 'Potential information disclosure in error handling',
-                        'confidence': 0.7,
-                        'recommendation': 'Avoid exposing sensitive information in error messages',
+                        'description': 'Stack trace may be exposed to end users',
+                        'confidence': 0.75,
+                        'recommendation': 'Log tracebacks server-side; return generic error messages to clients',
                         'scan_type': 'SAST'
                     })
-        
+                    break
+
         return findings
 

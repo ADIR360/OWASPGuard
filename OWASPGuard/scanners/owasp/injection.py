@@ -148,12 +148,14 @@ class InjectionScanner:
 
         # Pattern: Command execution with user input
         cmd_patterns = [
-            r'os\.system\([^)]*\+',
+            # os.system/popen — require user input or concat taint
+            r'os\.system\([^)]*(?:request\.|input\s*\(|\+\s*\w)',
+            r'os\.popen\([^)]*(?:request\.|input\s*\(|\+\s*\w)',
             r'subprocess\.(call|run|Popen)\([^)]*shell\s*=\s*True',
-            r'eval\s*\(',
-            r'exec\s*\(',
-            r'os\.popen\([^)]*\+',
             r'popen\s*\([^)]*\+',
+            # eval/exec with user input only (not bare constant calls)
+            r'eval\s*\([^)]*(?:request\.|input\s*\(|\+\s*\w)',
+            r'exec\s*\([^)]*(?:request\.|input\s*\(|\+\s*\w)',
         ]
 
         lines = content.split('\n')

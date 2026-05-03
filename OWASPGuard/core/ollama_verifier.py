@@ -71,7 +71,6 @@ def _is_obvious_false_positive(finding: dict) -> bool:
             return True
         
         # Only exact placeholder matches (very conservative)
-        import re
         val_match = re.search(r'["\']([^"\']+)["\']', line)
         if val_match:
             val = val_match.group(1).lower().strip()
@@ -82,13 +81,155 @@ def _is_obvious_false_positive(finding: dict) -> bool:
             if val in placeholders:
                 return True
     
-    # ── 4. Weak crypto used explicitly for checksums/caching ──
-    if any(k in vuln_type for k in ['weak_hash', 'weak_crypto', 'md5', 'sha1']):
-        safe_contexts = ['checksum', 'etag', 'cache_key', 'fingerprint']
-        if any(p in line for p in safe_contexts):
+    # ── 5. Lock / package manifest files ── 
+    # These contain base64 SHA-512 integrity hashes that randomly contain
+    # cipher names (RC2, DES, RC4) and are NEVER executable code.
+    import os
+    _name = os.path.basename(file_path)
+    _LOCK_FILES = {
+        'package-lock.json', 'yarn.lock', 'npm-shrinkwrap.json',
+        'pipfile.lock', 'poetry.lock', 'gemfile.lock', 'composer.lock',
+    }
+    if _name.lower() in _LOCK_FILES:
+        return True
+    # Minified / compiled / map files are not source code
+    for ext in ('.min.js', '.min.css', '.map', '.pyc', '.lock'):
+        if _name.endswith(ext):
             return True
-    
+
+    # ── 6. Lines that are base64 integrity hashes or long data values ──
+    # e.g. "integrity": "sha512-1oDcnEp3..."  /  "sha256-abc...=="
+    if re.search(r'(?:\"integrity\"\s*:\s*)?\"?(sha\d+|md5)-[A-Za-z0-9+/=]{10,}\"?', line, re.IGNORECASE):
+        return True
+    # Very long base64 values embedded in JSON/lock files
+    if re.search(r'\"[A-Za-z0-9+/=]{40,}\"', line):
+        return True
+
+    # ── 7. eval/exec on constant string literals ──
+    # eval("1+1") or exec("pass") in test runners / compile-time AST tools.
+    # These are bad practice but NOT exploitable injection.
+    if vuln_type in ('code_injection', 'command_injection'):
+        if re.search(r'\b(?:eval|exec)\s*\(\s*["\'][^"\']*["\']\s*\)', line):
+            return True
+
+    # ── 8. DEBUG=True in dev/local/test settings files ──
+    if vuln_type == 'debug_enabled':
+        _name = os.path.basename(file_path)
+        _dev_words = ('dev', 'local', 'test', 'staging', 'sandbox', 'ci', 'debug')
+        if any(w in _name.lower() for w in _dev_words):
+            return True
+
+    # ── 9. verify=False outside an HTTP client call context ──
+    # ssl.SSLContext.verify_mode = ssl.CERT_NONE is valid config;
+    # requests.get(url, verify=False) is dangerous.
+    if vuln_type == 'ssl_verification_disabled':
+        _http_tokens = ['requests.', 'httpx.', '.get(', '.post(', '.put(',
+                        'session.', 'urllib.request', 'urlopen(']
+        if not any(tok in line for tok in _http_tokens):
+            return True
+
     return False
+
+
+# ---------------------------------------------------------------------------
+# Composite Confidence Scorer
+# ---------------------------------------------------------------------------
+
+def compute_confidence_score(finding: dict) -> float:
+    """
+    Compute a composite [0.0 – 1.0] confidence score for a finding.
+
+    Formula:
+        score = (ml_confidence × 0.40)
+              + (ai_confidence × 0.40)
+              + (heuristic_score × 0.20)
+
+    Where heuristic_score starts at 1.0 and is penalised by FP signals
+    already computed in _is_obvious_false_positive().
+
+    Findings with score < AI_REVIEW_THRESHOLD should be queued for
+    Ollama re-verification.
+    """
+    import os as _os
+
+    line      = (finding.get('line_content') or finding.get('code_snippet') or '').strip()
+    file_path = (finding.get('file_path') or '').lower()
+    vuln_type = (finding.get('type') or finding.get('vuln_type') or '').lower()
+    basename  = _os.path.basename(file_path)
+
+    # ── 1. ML confidence component ───────────────────────────────────────────
+    ml_conf = finding.get('ml_confidence')
+    if ml_conf is None:
+        # No ML score — treat as 0.50 (middle, not absence of signal)
+        ml_comp = 0.50
+    else:
+        ml_comp = float(ml_conf)
+
+    # ── 2. AI confidence component (from previous Ollama run, if any) ────────
+    ai_conf    = finding.get('ai_confidence')
+    ai_verdict = (finding.get('ai_verdict') or '').upper()
+    if ai_conf is None:
+        # Never been through Ollama — treat as 0.50
+        ai_comp = 0.50
+    else:
+        ai_conf_f = float(ai_conf)
+        if ai_verdict == 'FALSE_POSITIVE':
+            # FP signal: high ai_confidence means LOW overall confidence
+            ai_comp = 1.0 - ai_conf_f
+        else:
+            ai_comp = ai_conf_f
+
+    # ── 3. Heuristic score — penalise known FP signals ───────────────────────
+    heuristic = 1.0
+
+    _LOCK_NAMES = {
+        'package-lock.json', 'yarn.lock', 'npm-shrinkwrap.json',
+        'pipfile.lock', 'poetry.lock', 'gemfile.lock', 'composer.lock',
+        'cargo.lock', 'go.sum', 'pnpm-lock.yaml', 'packages.lock.json',
+    }
+    _LOCK_EXTS = ('.min.js', '.min.css', '.map', '.pyc', '.lock', '.min.jsx')
+
+    if basename.lower() in _LOCK_NAMES:
+        heuristic -= 0.90  # almost certainly FP
+    elif any(basename.lower().endswith(e) for e in _LOCK_EXTS):
+        heuristic -= 0.80
+
+    line_lower = line.lower().strip()
+    if line_lower.startswith(('#', '//', '/*', '"""', "'''")):
+        heuristic -= 0.70   # comment line
+
+    if re.search(r'(sha\d+|md5)-[A-Za-z0-9+/=]{40,}', line, re.IGNORECASE):
+        heuristic -= 0.85   # integrity hash
+
+    if re.search(r'"(resolved|version|integrity)"\s*:', line):
+        heuristic -= 0.70   # lock file JSON field
+
+    name = basename
+    if (name.startswith('test_') or name.endswith('_test.py')
+            or name.endswith('.test.js') or name.endswith('.spec.js')):
+        heuristic -= 0.40   # test file
+
+    if any(d in file_path for d in ['/mocks/', '/__mocks__/', '/fixtures/', '/mock/']):
+        heuristic -= 0.50   # mock/fixture directory
+
+    if vuln_type in ('code_injection', 'command_injection'):
+        if re.search(r'\b(?:eval|exec)\s*\(\s*["\'][^"\']*["\']\s*\)', line):
+            heuristic -= 0.60   # constant-arg eval/exec
+
+    if any(k in vuln_type for k in ['hardcoded', 'secret', 'api_key', 'credential']):
+        env_lookups = ['os.environ', 'os.getenv', 'environ.get', 'process.env.']
+        if any(p in line_lower for p in env_lookups):
+            heuristic -= 0.70   # reading from env, not hardcoded
+
+    heuristic = max(0.0, min(1.0, heuristic))
+
+    # ── Final weighted composite ─────────────────────────────────────────────
+    score = (ml_comp * 0.40) + (ai_comp * 0.40) + (heuristic * 0.20)
+    return round(min(1.0, max(0.0, score)), 4)
+
+
+# Default threshold — findings below this are auto-queued for AI review
+AI_REVIEW_THRESHOLD = 0.55
 
 
 # ---------------------------------------------------------------------------
@@ -306,9 +447,35 @@ UNCERTAIN — Use ONLY when:
   ? The vulnerability depends on runtime configuration not visible in code
   ? The finding spans multiple files and you can only see a fragment
 
-CRITICAL INSTRUCTION: Most static analysis findings from mature scanners ARE real
-vulnerabilities. Your role is to CONFIRM them, not dismiss them. The base rate for
-true positives in this scanner is approximately 60-70%. Maintain this ratio.
+CONTEXT QUALITY WARNING
+═══════════════════════════════════════════════════════════════
+Before analysis, check: is the code context ABOVE actually executable source code
+(Python, JavaScript, etc.), or is it:
+  - A JSON/YAML data file, lock file, or package manifest?
+  - Minified or compiled code with no readable logic?
+  - Base64-encoded data, hashes, or binary content?
+  - Configuration data with no actual code execution?
+
+If YES to any of the above → the finding is almost certainly a FALSE_POSITIVE
+caused by the scanner pattern-matching text inside data values rather than
+real code. Set verdict=FALSE_POSITIVE and confidence≥0.85.
+
+═══════════════════════════════════════════════════════════════
+MANDATORY EVIDENCE RULE
+═══════════════════════════════════════════════════════════════
+Your reasoning field MUST quote at least one SPECIFIC LINE from the code context
+above. If you cannot point to a real line of code that proves your verdict,
+you do not have sufficient evidence and MUST use UNCERTAIN with confidence≤0.40.
+
+NEVER invent or paraphrase code that is not literally present in the context block.
+If the context is empty or non-executable, do NOT fabricate a code narrative.
+
+═══════════════════════════════════════════════════════════════
+VERDICT CALIBRATION
+═══════════════════════════════════════════════════════════════
+SAST scanners have a 30-60% false positive rate. Your job is ACCURATE classification,
+not confirmation. Do not favor TRUE_POSITIVE — treat each finding from first principles.
+When in doubt, UNCERTAIN is always correct and far better than a fabricated verdict.
 
 ═══════════════════════════════════════════════════════════════
 CONFIDENCE CALIBRATION

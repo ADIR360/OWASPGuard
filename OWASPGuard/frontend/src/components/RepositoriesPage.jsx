@@ -439,8 +439,13 @@ export function RepositoriesPage() {
 
   // ════════ DETAIL VIEW ════════
   if (selectedRepo) {
-    const totalFindings = repoFindings.length
+  // Use server-side raw counts for the summary cards — same methodology as dashboard.
+    // repoFindings.length is the deduplicated list (good for the table) but the
+    // card totals must match the per-severity breakdown from severity_summary.
     const sevCounts = repoSeverity
+    const totalFindings = Object.keys(sevCounts).length
+      ? Object.values(sevCounts).reduce((a, b) => a + b, 0)
+      : repoFindings.length
     return (
       <div className="repos-page">
         <div className="repos-header">

@@ -15,7 +15,18 @@ const SEVERITY_COLORS = {
   INFO: '#718096',
 }
 
-function buildSeverityData(findings) {
+function buildSeverityData(findings, severitySummary) {
+  // Prefer server-side summary (full dataset) over local array counting (capped at 500)
+  if (severitySummary && Object.values(severitySummary).some(v => v > 0)) {
+    return Object.entries({
+      CRITICAL: severitySummary.CRITICAL || 0,
+      HIGH: severitySummary.HIGH || 0,
+      MEDIUM: (severitySummary.MEDIUM || 0) + (severitySummary.MODERATE || 0),
+      LOW: severitySummary.LOW || 0,
+      INFO: severitySummary.INFO || 0,
+    }).map(([name, value]) => ({ name, value }))
+  }
+  // Fallback: count from local findings array
   const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0, INFO: 0 }
   for (const f of findings) {
     const s = (f.severity || 'INFO').toUpperCase()
@@ -37,11 +48,11 @@ const renderCustomizedLabel = ({ cx, cy, midAngle, innerRadius, outerRadius, nam
   )
 }
 
-export function AnalyticsPanel({ findings, onScan, loading }) {
+export function AnalyticsPanel({ findings, severitySummary, onScan, loading }) {
   if (!findings.length && !onScan) return null
 
-  const severityData = buildSeverityData(findings)
-  const hasData = findings.length > 0
+  const severityData = buildSeverityData(findings, severitySummary)
+  const hasData = findings.length > 0 || (severitySummary && Object.values(severitySummary).some(v => v > 0))
 
   return (
     <section className="analytics-split">

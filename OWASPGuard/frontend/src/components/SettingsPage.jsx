@@ -1,10 +1,12 @@
 import { useState, useEffect } from 'react'
 import { useAuth } from './AuthContext'
 import { connectGitHub, disconnectGitHub, getGitHubStatus } from '../api'
+import { AIReviewTab } from './AIReviewTab'
 
 const TABS = [
   { key: 'profile',      label: 'Profile',       icon: '👤' },
   { key: 'integrations', label: 'Integrations',  icon: '🔗' },
+  { key: 'aireview',    label: 'AI Review',     icon: '🤖' },
   { key: 'apikeys',      label: 'API Keys',       icon: '🔑' },
   { key: 'notifications',label: 'Notifications',  icon: '🔔' },
 ]
@@ -37,6 +39,7 @@ export function SettingsPage() {
         <div className="settings-content">
           {activeTab === 'profile'       && <ProfileTab user={user} onLogout={logout} />}
           {activeTab === 'integrations'  && <IntegrationsTab authToken={token} />}
+          {activeTab === 'aireview'      && <AIReviewTab authToken={token} userRole={user?.role} />}
           {activeTab === 'apikeys'       && <PlaceholderTab title="API Keys" icon="🔑" text="Generate API keys for CI/CD pipelines and programmatic access." />}
           {activeTab === 'notifications' && <PlaceholderTab title="Notifications" icon="🔔" text="Configure email and in-app notification preferences." />}
         </div>

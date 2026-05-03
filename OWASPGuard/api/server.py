@@ -292,14 +292,23 @@ def _auto_scan_worker():
 
     while not _auto_scan_stop.is_set():
         try:
+            # Use a short-lived session ONLY to read the repo list, then close it.
+            # A long-lived session across the full scan cycle causes stale
+            # identity-map caching and resource leaks — each cycle must see
+            # the latest committed DB state.
             db = next(get_db())
-            repos = (
-                db.query(Repository)
-                .order_by(
-                    Repository.last_scan.asc().nullsfirst()  # never-scanned first (FIFO)
+            try:
+                repos = (
+                    db.query(Repository)
+                    .order_by(
+                        Repository.last_scan.asc().nullsfirst()  # never-scanned first
+                    )
+                    .all()
                 )
-                .all()
-            )
+                repos = list(repos)  # detach from session before closing
+            finally:
+                db.close()
+
             if not repos:
                 log.info("[AutoScan] No repos to scan, sleeping...")
                 _auto_scan_stop.wait(_AUTO_SCAN_INTERVAL)
@@ -2515,6 +2524,368 @@ def bulk_ignore_vulnerabilities(
 
     db.commit()
     return {"message": f"{ignored_count} vulnerabilities ignored", "ignored_count": ignored_count}
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# AI REVIEW CENTER — Deep Ollama-powered re-verification pipeline
+# ═══════════════════════════════════════════════════════════════════════════
+
+# Import scorer from core
+try:
+    from OWASPGuard.core.ollama_verifier import (
+        compute_confidence_score, AI_REVIEW_THRESHOLD,
+        _build_prompt, _call_ollama, _parse_json_response,
+        _heuristic_classify, _ensure_ollama_running, _is_obvious_false_positive,
+    )
+    _SCORER_AVAILABLE = True
+except ImportError:
+    try:
+        from core.ollama_verifier import (
+            compute_confidence_score, AI_REVIEW_THRESHOLD,
+            _build_prompt, _call_ollama, _parse_json_response,
+            _heuristic_classify, _ensure_ollama_running, _is_obvious_false_positive,
+        )
+        _SCORER_AVAILABLE = True
+    except ImportError:
+        _SCORER_AVAILABLE = False
+        log.warning("[AIReview] Could not import ollama_verifier — heuristic fallback only")
+
+
+# ── Global AI Review State ────────────────────────────────────────────────────
+_ai_review_state: dict = {
+    "status": "idle",          # idle | running | done | error
+    "mode": None,              # "full" | "auto_triage"
+    "progress": 0,
+    "total": 0,
+    "suppressed": 0,
+    "kept": 0,
+    "uncertain": 0,
+    "started_at": None,
+    "finished_at": None,
+    "results": [],             # last 50 per-finding results (for live feed)
+    "error": None,
+}
+_ai_review_lock = threading.Lock()
+
+
+def _finding_to_review_dict(f: "Finding") -> dict:
+    """Convert a DB Finding to a dict suitable for compute_confidence_score / _build_prompt."""
+    return {
+        "id": f.id,
+        "file_path": f.file_path or "",
+        "line_number": f.line_number,
+        "line_content": f.code_snippet or "",
+        "code_snippet": f.code_snippet or "",
+        "context_window": f.context_window or f.code_snippet or "",
+        "vuln_type": f.vuln_type or "",
+        "type": f.vuln_type or "",
+        "description": f.description or "",
+        "owasp_category": f.owasp_category or "",
+        "severity": f.severity or "MEDIUM",
+        "ml_confidence": f.ml_confidence,
+        "ai_verdict": f.ai_verdict,
+        "ai_confidence": f.ai_confidence,
+        "scan_type": f.scan_type or "",
+        "rule_id": f.rule_id or "",
+        "package": f.package or "",
+        "version": f.version or "",
+        "cve_id": f.cve_id or "",
+    }
+
+
+def _run_ai_review_task(admin_id: int, mode: str = "full", threshold: float = None):
+    """
+    Background thread: re-evaluate every OPEN finding through the full Ollama pipeline.
+
+    mode = "full"         → review ALL open findings
+    mode = "auto_triage"  → only findings whose composite score < threshold
+    """
+    from OWASPGuard.api.db import SessionLocal
+    db = SessionLocal()
+
+    if threshold is None:
+        threshold = AI_REVIEW_THRESHOLD if _SCORER_AVAILABLE else 0.55
+
+    try:
+        with _ai_review_lock:
+            _ai_review_state.update({
+                "status": "running", "mode": mode,
+                "progress": 0, "suppressed": 0, "kept": 0, "uncertain": 0,
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "finished_at": None, "results": [], "error": None,
+            })
+
+        # ── Load open findings ────────────────────────────────────────────────
+        open_findings = db.query(Finding).filter(Finding.status == VulnStatus.OPEN).all()
+
+        # ── Filter by confidence if auto_triage mode ──────────────────────────
+        if mode == "auto_triage" and _SCORER_AVAILABLE:
+            queue = []
+            for f in open_findings:
+                d = _finding_to_review_dict(f)
+                score = compute_confidence_score(d)
+                if score < threshold:
+                    queue.append((f, score))
+        else:
+            # full mode: all open findings, compute score for reporting
+            queue = []
+            for f in open_findings:
+                d = _finding_to_review_dict(f) if _SCORER_AVAILABLE else {}
+                score = compute_confidence_score(d) if _SCORER_AVAILABLE else 0.50
+                queue.append((f, score))
+
+        total = len(queue)
+        with _ai_review_lock:
+            _ai_review_state["total"] = total
+
+        if total == 0:
+            with _ai_review_lock:
+                _ai_review_state.update({
+                    "status": "done", "progress": 0, "total": 0,
+                    "suppressed": 0, "kept": 0, "uncertain": 0,
+                    "finished_at": datetime.now(timezone.utc).isoformat(),
+                })
+            return
+
+        # ── Ensure Ollama is available ────────────────────────────────────────
+        ollama_ok = _ensure_ollama_running() if _SCORER_AVAILABLE else False
+        log.info("[AIReview] Starting %s review — %d findings queued, ollama=%s", mode, total, ollama_ok)
+
+        now = datetime.now(timezone.utc)
+        suppressed = kept = uncertain = 0
+        recent_results = []
+        _FP_AUTO_IGNORE_THRESHOLD = 0.75  # suppress only if AI is ≥75% confident it's FP
+
+        for idx, (f, pre_score) in enumerate(queue):
+            fdict = _finding_to_review_dict(f)
+            result_entry = {
+                "id": f.id,
+                "file_path": f.file_path or "",
+                "vuln_type": f.vuln_type or "",
+                "severity": f.severity or "MEDIUM",
+                "pre_score": pre_score,
+                "verdict": None,
+                "confidence": None,
+                "reasoning": None,
+                "action": None,
+            }
+
+            # ── Heuristic pre-screen: skip definitive FPs directly ────────────
+            if _SCORER_AVAILABLE and _is_obvious_false_positive(fdict):
+                verdict    = "FALSE_POSITIVE"
+                confidence = 0.92
+                reasoning  = "Heuristic pre-screen: finding matches a definitive false-positive pattern (lock file, hash line, comment, env-var read, test file)."
+            elif ollama_ok and _SCORER_AVAILABLE:
+                # ── Full Ollama re-verification ───────────────────────────────
+                prompt = _build_prompt(fdict)
+                raw    = _call_ollama("phi3:mini", prompt)
+                parsed = _parse_json_response(raw)
+
+                if not parsed or "verdict" not in parsed:
+                    # Ollama returned garbage — fall back to heuristics
+                    parsed = _heuristic_classify(fdict)
+
+                verdict    = parsed.get("verdict", "UNCERTAIN")
+                confidence = float(parsed.get("confidence", 0.50))
+                reasoning  = (parsed.get("reasoning") or "")[:500]
+            else:
+                # ── Heuristic fallback (Ollama unavailable) ───────────────────
+                parsed     = _heuristic_classify(fdict) if _SCORER_AVAILABLE else {"verdict": "UNCERTAIN", "confidence": 0.30, "reasoning": "Ollama unavailable; heuristic fallback."}
+                verdict    = parsed.get("verdict", "UNCERTAIN")
+                confidence = float(parsed.get("confidence", 0.30))
+                reasoning  = (parsed.get("reasoning") or "")[:500]
+
+            result_entry.update({"verdict": verdict, "confidence": confidence, "reasoning": reasoning})
+
+            # ── Apply verdict to DB ───────────────────────────────────────────
+            if verdict == "FALSE_POSITIVE" and confidence >= _FP_AUTO_IGNORE_THRESHOLD:
+                reason_text = f"[AI Review/{mode}] {reasoning or 'AI confirmed false positive'} (confidence={confidence:.0%})"
+                f.status          = VulnStatus.IGNORED
+                f.ignore_category = IgnoreCategory.FALSE_POSITIVE
+                f.ignore_reason   = reason_text[:1000]
+                f.ignored_by      = admin_id
+                f.ignored_at      = now
+                f.ai_verdict      = verdict
+                f.ai_confidence   = confidence
+                f.ai_reasoning    = reasoning
+                f.verification_status = "AI_VERIFIED"
+                db.add(VulnerabilityEvent(
+                    finding_id=f.id,
+                    event_type=EventType.AUTO_IGNORED,
+                    user_id=admin_id,
+                    notes=reason_text[:500],
+                ))
+                suppressed += 1
+                result_entry["action"] = "suppressed"
+            elif verdict == "UNCERTAIN":
+                # Mark for human review, leave OPEN
+                f.verification_status = "NEEDS_REVIEW"
+                f.ai_verdict          = verdict
+                f.ai_confidence       = confidence
+                f.ai_reasoning        = reasoning
+                uncertain += 1
+                result_entry["action"] = "needs_review"
+            else:
+                # TRUE_POSITIVE or low-confidence FP → keep open, update AI fields
+                f.ai_verdict          = verdict
+                f.ai_confidence       = confidence
+                f.ai_reasoning        = reasoning
+                f.verification_status = "AI_VERIFIED"
+                kept += 1
+                result_entry["action"] = "kept_open"
+
+            recent_results.append(result_entry)
+
+            # Commit every 25 and update progress
+            if (idx + 1) % 25 == 0:
+                db.commit()
+                with _ai_review_lock:
+                    _ai_review_state["progress"] = idx + 1
+                    _ai_review_state["suppressed"] = suppressed
+                    _ai_review_state["kept"] = kept
+                    _ai_review_state["uncertain"] = uncertain
+                    _ai_review_state["results"] = recent_results[-50:]
+
+        db.commit()
+
+        with _ai_review_lock:
+            _ai_review_state.update({
+                "status": "done",
+                "progress": total,
+                "total": total,
+                "suppressed": suppressed,
+                "kept": kept,
+                "uncertain": uncertain,
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "results": recent_results[-50:],
+            })
+        log.info("[AIReview] Done — suppressed=%d kept=%d uncertain=%d", suppressed, kept, uncertain)
+
+    except Exception as exc:
+        log.exception("[AIReview] failed: %s", exc)
+        with _ai_review_lock:
+            _ai_review_state.update({
+                "status": "error",
+                "error": str(exc),
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+            })
+    finally:
+        db.close()
+
+
+class AIReviewRequest(BaseModel):
+    mode: str = "full"                    # "full" | "auto_triage"
+    threshold: Optional[float] = None     # override default 0.55
+
+
+@app.post("/api/ai-review/start")
+def start_ai_review(
+    body: AIReviewRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """
+    Start a deep AI-powered re-verification of all (or low-confidence) findings.
+
+    mode='full'        → every OPEN finding goes through Ollama
+    mode='auto_triage' → only findings with composite confidence < threshold
+
+    Returns immediately; poll /api/ai-review/status for live progress.
+    """
+    with _ai_review_lock:
+        if _ai_review_state.get("status") == "running":
+            raise HTTPException(status_code=409, detail="An AI review is already in progress")
+        _ai_review_state.update({
+            "status": "starting", "mode": body.mode,
+            "progress": 0, "total": 0,
+            "suppressed": 0, "kept": 0, "uncertain": 0,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "finished_at": None, "results": [], "error": None,
+        })
+
+    threshold = body.threshold if body.threshold is not None else (
+        AI_REVIEW_THRESHOLD if _SCORER_AVAILABLE else 0.55
+    )
+
+    t = threading.Thread(
+        target=_run_ai_review_task,
+        args=(current_user.id, body.mode, threshold),
+        daemon=True,
+    )
+    t.start()
+    return {"message": f"AI review ({body.mode}) started", "status": "running"}
+
+
+@app.get("/api/ai-review/status")
+def get_ai_review_status(current_user: User = Depends(get_current_user)):
+    """Poll for AI review progress + per-finding result feed."""
+    with _ai_review_lock:
+        return dict(_ai_review_state)
+
+
+@app.get("/api/ai-review/stats")
+def get_ai_review_stats(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Confidence distribution stats for the AI Review Settings panel.
+
+    Returns counts bucketed as: high (≥0.75), medium (0.55–0.75),
+    low (<0.55, needs review), and unverified (no AI run yet).
+    """
+    threshold = AI_REVIEW_THRESHOLD if _SCORER_AVAILABLE else 0.55
+
+    open_findings = db.query(Finding).filter(Finding.status == VulnStatus.OPEN).all()
+
+    high = medium = low = unverified = 0
+    for f in open_findings:
+        if f.ai_verdict is None and f.ml_confidence is None:
+            unverified += 1
+            continue
+        d = _finding_to_review_dict(f)
+        score = compute_confidence_score(d) if _SCORER_AVAILABLE else 0.50
+        if score >= 0.75:
+            high += 1
+        elif score >= threshold:
+            medium += 1
+        else:
+            low += 1
+
+    return {
+        "total_open": len(open_findings),
+        "high_confidence": high,
+        "medium_confidence": medium,
+        "low_confidence": low,
+        "unverified": unverified,
+        "needs_ai_review": low + unverified,
+        "threshold": threshold,
+        "scorer_available": _SCORER_AVAILABLE,
+    }
+
+
+@app.post("/api/ai-review/auto-triage")
+def trigger_auto_triage(
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """
+    Lightweight auto-triage: only processes findings with score < threshold.
+    Called manually from Settings or automatically after a new scan.
+    """
+    with _ai_review_lock:
+        if _ai_review_state.get("status") == "running":
+            return {"message": "Review already running", "status": "running"}
+
+    t = threading.Thread(
+        target=_run_ai_review_task,
+        args=(current_user.id, "auto_triage", AI_REVIEW_THRESHOLD if _SCORER_AVAILABLE else 0.55),
+        daemon=True,
+    )
+    t.start()
+    return {"message": "Auto-triage started", "status": "running"}
 
 
 # NOTE: This route MUST be defined BEFORE the /{vuln_id} routes to avoid path conflicts

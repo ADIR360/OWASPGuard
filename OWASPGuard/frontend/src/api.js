@@ -241,7 +241,66 @@ const streamDeepAnalysis = (authToken, vulnId, onStep, onDone, onError) => {
   }
 }
 
-export { runScan, getApiBase, downloadPdfReport, connectGitHub, previewGitHubRepos, runExploitAnalysis, getExploitAnalysis, streamDeepAnalysis, disconnectGitHub, getGitHubStatus }
+/**
+ * Get confidence distribution stats for the AI Review panel.
+ */
+async function getAIReviewStats(authToken) {
+  const base = getApiBase()
+  const res = await fetch(`${base}/ai-review/stats`, {
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `Stats failed (${res.status})`)
+  return data
+}
+
+/**
+ * Start a deep AI review job.
+ * mode: 'full' (all findings) | 'auto_triage' (low-confidence only)
+ * threshold: optional confidence cutoff override (default 0.55)
+ */
+async function startAIReview(authToken, mode = 'full', threshold = null) {
+  const base = getApiBase()
+  const body = { mode }
+  if (threshold !== null) body.threshold = threshold
+  const res = await fetch(`${base}/ai-review/start`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${authToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `AI review failed (${res.status})`)
+  return data
+}
+
+/**
+ * Poll for AI review progress + live per-finding result feed.
+ */
+async function getAIReviewStatus(authToken) {
+  const base = getApiBase()
+  const res = await fetch(`${base}/ai-review/status`, {
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `Status failed (${res.status})`)
+  return data
+}
+
+/**
+ * Trigger auto-triage: re-verify only low-confidence findings.
+ */
+async function triggerAutoTriage(authToken) {
+  const base = getApiBase()
+  const res = await fetch(`${base}/ai-review/auto-triage`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `Auto-triage failed (${res.status})`)
+  return data
+}
+
+export { runScan, getApiBase, downloadPdfReport, connectGitHub, previewGitHubRepos, runExploitAnalysis, getExploitAnalysis, streamDeepAnalysis, disconnectGitHub, getGitHubStatus, getAIReviewStats, startAIReview, getAIReviewStatus, triggerAutoTriage }
 
 /**
  * Check GitHub integration status.

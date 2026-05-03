@@ -70,10 +70,17 @@ class AuthenticationFailuresScanner:
         """Check for plaintext password storage"""
         findings = []
         
-        # Pattern: Password stored without hashing
+        # Pattern: Password stored without hashing.
+        # IMPORTANT: 'user.password = ' alone is NOT a vulnerability —
+        # Django/Flask ORM flows like user.password = make_password(pw) are safe.
+        # Only flag when RHS is a direct request.* lookup (plaintext from user)
+        # or a bare string literal (truly hardcoded plaintext).
         patterns = [
+            # Direct assignment from request (no hashing)
             r'password\s*=\s*request\.',
-            r'user\.password\s*=\s*',
+            r'user\.password\s*=\s*request\.',
+            # Plaintext string assigned as password
+            r'user\.password\s*=\s*["\'][^"\']+["\']',
             r'\.save\(\)\s*#.*password',
         ]
         

@@ -234,6 +234,48 @@ class DeepContextEngine:
         package     = finding.get("package") or ""
         cve_id      = finding.get("cve_id") or ""
 
+        # ── Lock / non-code file guard ────────────────────────────────────────
+        # Package lock files contain base64 SHA-512 integrity hashes where
+        # cipher names (RC2, DES, RC4…) appear as random substrings.
+        # These are NEVER real cryptographic algorithm usage.
+        import os as _os
+        _fname = _os.path.basename(file_path).lower()
+        _LOCK_FILES = {
+            'package-lock.json', 'yarn.lock', 'npm-shrinkwrap.json',
+            'pipfile.lock', 'poetry.lock', 'gemfile.lock', 'composer.lock',
+        }
+        _is_lock = (
+            _fname in _LOCK_FILES
+            or any(_fname.endswith(e) for e in ('.min.js', '.min.css', '.map', '.lock'))
+        )
+        if _is_lock:
+            yield self._step(
+                "thinking", file_path,
+                f"⚠️ `{_fname}` is a package lock/manifest file. "
+                "Cipher-like substrings inside SHA-512 integrity hashes are NOT real "
+                "cipher usage — this is a scanner false positive. Skipping LLM analysis."
+            )
+            yield self._step(
+                "verdict", self._exploration_label(),
+                f"File `{_fname}` is a lock/manifest file. The string '{vuln_type}' was "
+                "matched inside a base64-encoded SHA-512 integrity hash, not in executable code. "
+                "This is a FALSE POSITIVE.",
+                json.dumps({
+                    "verdict": "FALSE_POSITIVE",
+                    "exploitable": False,
+                    "confidence": 0.97,
+                    "summary": (
+                        f"File '{file_path}' is a package lock file. "
+                        "Cipher names inside SHA-512 base64 hashes are scanner false positives."
+                    ),
+                    "files_explored": 0,
+                    "searches_done": 0,
+                    "context_used": False,
+                    "ai_powered": False,
+                })
+            )
+            return
+
         is_sca = (
             scan_type == "SCA"
             or rule_id.startswith("sca-")
@@ -593,16 +635,51 @@ CODE / CONTEXT EXPLORED ({self._files_explored} file(s) traversed):
 {context_display}
 ```
 
-Determine:
-1. Is user-controlled input reaching a dangerous sink WITHOUT sanitization?
-2. For SCA: Is this package actually used in the project? Does the CVE affect this use case?
-3. Is there any effective mitigation (parameterized queries, escaping, ORM, etc.)?
+══════════════════════════════════════════════════════════════
+CONTEXT QUALITY CHECK (answer this first):
+══════════════════════════════════════════════════════════════
+Is the code context above actually executable source code (Python/JS/etc.)?  
+Or is it any of: JSON data file, package lock file, base64 hashes, YAML config,
+minified/compiled code, or any non-executable data?
+
+If NON-CODE → set verdict=FALSE_POSITIVE, confidence≥0.90, and state why in reasoning.
+              Do NOT attempt source analysis on non-code data.
+
+══════════════════════════════════════════════════════════════
+FOR EXECUTABLE CODE — answer these three questions from the code ONLY:
+══════════════════════════════════════════════════════════════
+1. SOURCE: Is there user-controlled input visible in this code?
+   (request params, form data, file content, URL segments, headers)
+   → For SCA: Is the vulnerable dependency function actually imported/used?
+
+2. SINK: Is there a dangerous operation in this code?
+   (SQL execution, command execution, eval, pickle.loads, innerHTML, weak crypto
+    for SECURITY purposes — NOT checksums/caching)
+
+3. FLOW: Does user input reach the sink WITHOUT effective sanitization?
+   (parameterized queries, escaping, ORM, input validation = NOT exploitable)
+   → ONE effective sanitizer breaks the chain → FALSE_POSITIVE
+
+MANDATORY EVIDENCE RULE:
+  Your reasoning MUST quote a SPECIFIC LINE from the code context above that
+  proves your verdict. If you cannot cite an actual code line as evidence,
+  you MUST use verdict=UNCERTAIN with confidence≤0.40.
+  NEVER invent code details. NEVER apply generic knowledge if the code
+  context contradicts it.
+
+VERDICT RULES:
+  TRUE_POSITIVE  = Source → unsanitized → Sink → Reachable (all 3 links confirmed)
+  FALSE_POSITIVE = ANY link is broken OR context is non-code data
+  UNCERTAIN      = Cannot determine from available code (use freely when unsure)
+
+SAST scanners have 30-60% false positive rate. Do NOT bias toward TRUE_POSITIVE.
+When in doubt, UNCERTAIN is always correct and far better than a fabricated verdict.
 
 Respond with ONLY this JSON (no text before or after):
 {{
   "verdict": "TRUE_POSITIVE",
   "confidence": 0.85,
-  "reasoning": "One sentence with specific evidence from the code above."
+  "reasoning": "Quote a specific line from the code context that proves this verdict."
 }}
 
 verdict must be exactly: TRUE_POSITIVE, FALSE_POSITIVE, or UNCERTAIN"""

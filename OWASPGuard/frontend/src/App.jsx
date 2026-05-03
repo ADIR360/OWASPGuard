@@ -188,7 +188,7 @@ function Dashboard() {
         </div>
       )}
 
-      <AnalyticsPanel findings={findings} onScan={handleScan} loading={loading} />
+      <AnalyticsPanel findings={findings} severitySummary={severitySummary} onScan={handleScan} loading={loading} />
 
       {/* Filter Bar */}
       <FilterBar

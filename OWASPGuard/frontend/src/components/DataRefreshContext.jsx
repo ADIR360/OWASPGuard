@@ -48,12 +48,12 @@ export function useManualRefresh() {
 
 /** "● Live" pill — shows pulse dot + countdown ring */
 export function RefreshIndicator({ loading }) {
-  const { refresh } = useContext(RefreshCtx)
+  const { tick, refresh } = useContext(RefreshCtx)
   const [countdown, setCountdown] = useState(POLL_MS / 1000)
   const cdRef = useRef(null)
 
-  // Reset and run countdown whenever parent refreshes (tick changes from outside)
-  const resetCountdown = useCallback(() => {
+  // Reset countdown every time tick changes (auto-poll or manual refresh)
+  useEffect(() => {
     setCountdown(POLL_MS / 1000)
     clearInterval(cdRef.current)
     cdRef.current = setInterval(() => {
@@ -62,12 +62,8 @@ export function RefreshIndicator({ loading }) {
         return c - 1
       })
     }, 1000)
-  }, [])
-
-  useEffect(() => {
-    resetCountdown()
     return () => clearInterval(cdRef.current)
-  }, [resetCountdown])
+  }, [tick])   // ← reset on every tick, not just mount
 
   return (
     <button

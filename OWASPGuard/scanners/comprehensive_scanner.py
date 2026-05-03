@@ -52,21 +52,21 @@ class ComprehensiveScanner:
                 {'pattern': r'\.format\s*\([^)]*request\.', 'type': 'sql_injection', 'severity': 'HIGH'},
                 {'pattern': r'f["\'].*\{.*request\.', 'type': 'sql_injection', 'severity': 'HIGH'},
                 # ORM raw / extra() with user input
-                {'pattern': r'\.raw\s*\([^)]*\+', 'type': 'sql_injection', 'severity': 'HIGH'},
+                {'pattern': r'\.raw\s*\([^)]*\+\s*\w', 'type': 'sql_injection', 'severity': 'HIGH'},
                 {'pattern': r'\.extra\s*\(\s*where\s*=.*\+', 'type': 'sql_injection', 'severity': 'HIGH'},
-                {'pattern': r'db\.execute\s*\([^)]*\+', 'type': 'sql_injection', 'severity': 'HIGH'},
-                {'pattern': r'text\s*\([^)]*\+', 'type': 'sql_injection', 'severity': 'MEDIUM'},
+                {'pattern': r'db\.execute\s*\([^)]*\+\s*\w', 'type': 'sql_injection', 'severity': 'HIGH'},
 
-                # Command Injection
-                {'pattern': r'os\.system\s*\(', 'type': 'command_injection', 'severity': 'CRITICAL'},
-                {'pattern': r'os\.popen\s*\(', 'type': 'command_injection', 'severity': 'CRITICAL'},
+                # Command Injection — require user-input taint OR string concat so
+                # bare os.system("fixed string") in tooling scripts doesn't trigger.
+                {'pattern': r'os\.system\s*\([^)]*(?:request\.|\+\s*\w|f["\'])', 'type': 'command_injection', 'severity': 'CRITICAL'},
+                {'pattern': r'os\.popen\s*\([^)]*(?:request\.|\+\s*\w|f["\'])', 'type': 'command_injection', 'severity': 'CRITICAL'},
                 {'pattern': r'subprocess\.(call|run|Popen)\s*\([^)]*shell\s*=\s*True', 'type': 'command_injection', 'severity': 'HIGH'},
                 {'pattern': r'subprocess\.check_output\s*\([^)]*shell\s*=\s*True', 'type': 'command_injection', 'severity': 'HIGH'},
 
-                # Code Injection
-                {'pattern': r'\beval\s*\(', 'type': 'code_injection', 'severity': 'CRITICAL'},
-                {'pattern': r'\bexec\s*\(', 'type': 'code_injection', 'severity': 'CRITICAL'},
-                {'pattern': r'__import__\s*\(', 'type': 'code_injection', 'severity': 'HIGH'},
+                # Code Injection — require dynamic/user input; skip bare eval("constant")
+                {'pattern': r'\beval\s*\([^)]*(?:request\.|\+\s*\w|input\s*\(|os\.environ)', 'type': 'code_injection', 'severity': 'CRITICAL'},
+                {'pattern': r'\bexec\s*\([^)]*(?:request\.|\+\s*\w|input\s*\()', 'type': 'code_injection', 'severity': 'CRITICAL'},
+                {'pattern': r'__import__\s*\([^)]*request\.', 'type': 'code_injection', 'severity': 'HIGH'},
                 {'pattern': r'compile\s*\([^)]*request\.', 'type': 'code_injection', 'severity': 'CRITICAL'},
 
                 # SSTI
@@ -77,17 +77,21 @@ class ComprehensiveScanner:
 
             # ── A03: XSS ─────────────────────────────────────────────────
             'xss': [
-                {'pattern': r'\.innerHTML\s*=', 'type': 'xss', 'severity': 'HIGH'},
-                {'pattern': r'\.outerHTML\s*=', 'type': 'xss', 'severity': 'HIGH'},
-                {'pattern': r'document\.write\s*\(', 'type': 'xss', 'severity': 'HIGH'},
+                # Only flag when a variable (not a string literal) is assigned.
+                # element.innerHTML = '<b>bold</b>' is fine;
+                # element.innerHTML = userData is NOT.
+                {'pattern': r'\.innerHTML\s*=\s*(?!["\'])\S', 'type': 'xss', 'severity': 'HIGH'},
+                {'pattern': r'\.outerHTML\s*=\s*(?!["\'])\S', 'type': 'xss', 'severity': 'HIGH'},
+                {'pattern': r'document\.write\s*\([^)]*(?:request\.|user|input|param|query)', 'type': 'xss', 'severity': 'HIGH'},
                 {'pattern': r'\.html\s*\([^)]*request\.', 'type': 'xss', 'severity': 'HIGH'},
                 {'pattern': r'response\.write\s*\([^)]*request\.', 'type': 'xss', 'severity': 'HIGH'},
-                {'pattern': r'v-html\s*=', 'type': 'xss', 'severity': 'HIGH'},
-                {'pattern': r'dangerouslySetInnerHTML', 'type': 'xss', 'severity': 'HIGH'},
-                {'pattern': r'\$\([^)]+\)\.html\s*\(', 'type': 'xss', 'severity': 'HIGH'},
-                {'pattern': r'\.insertAdjacentHTML\s*\(', 'type': 'xss', 'severity': 'HIGH'},
+                {'pattern': r'v-html\s*=\s*["\']\{', 'type': 'xss', 'severity': 'HIGH'},
+                # dangerouslySetInnerHTML only when __html value is a variable
+                {'pattern': r'dangerouslySetInnerHTML\s*=\s*\{\s*\{\s*__html\s*:\s*(?!["\'])', 'type': 'xss', 'severity': 'HIGH'},
+                {'pattern': r'\.insertAdjacentHTML\s*\([^)]*(?:request\.|user|input|param)', 'type': 'xss', 'severity': 'HIGH'},
                 {'pattern': r'\|\s*safe', 'type': 'xss', 'severity': 'MEDIUM'},
             ],
+
 
             # ── A02: Crypto Failures ──────────────────────────────────────
             'crypto': [
@@ -95,19 +99,28 @@ class ComprehensiveScanner:
                 {'pattern': r'hashlib\.sha1\s*\(', 'type': 'weak_hash', 'severity': 'MEDIUM'},
                 {'pattern': r'\bDES\s*\.', 'type': 'weak_encryption', 'severity': 'HIGH'},
                 {'pattern': r'\bRC4\b', 'type': 'weak_encryption', 'severity': 'HIGH'},
+                # RC2 — only match when next to code tokens (.new, import, Cipher)
+                # to avoid false positives in base64 hashes like "cRC2DoNUA6"
+                {'pattern': r'\bRC2\s*\.new\s*\(', 'type': 'weak_encryption', 'severity': 'HIGH'},
+                {'pattern': r'import\s+RC2\b', 'type': 'weak_encryption', 'severity': 'HIGH'},
+                {'pattern': r'from\s+\S+\s+import\s+RC2\b', 'type': 'weak_encryption', 'severity': 'HIGH'},
                 {'pattern': r'Math\.random\s*\(\)', 'type': 'insecure_random', 'severity': 'MEDIUM'},
                 {'pattern': r'random\.random\s*\(\)', 'type': 'insecure_random', 'severity': 'LOW'},
             ],
 
             # ── A02: Hardcoded Credentials (4-layer: regex+taxonomy+entropy+AI) ──
             'hardcoded_credentials': [
-                {'pattern': r'(?:password|passwd|pwd)\s*=\s*["\'][^"\']{4,}["\']',
+                # Require quoted value ≥ 8 chars so short/empty strings skip.
+                # Require the RHS is a plain string, NOT a function call or env lookup.
+                # Each pattern anchors the = to be followed immediately by a quote.
+                {'pattern': r'(?:password|passwd|pwd)\s*=\s*["\'][^"\']{8,}["\']',
                  'type': 'hardcoded_password', 'severity': 'CRITICAL'},
-                {'pattern': r'api[_-]?key\s*=\s*["\'][^"\']+["\']',
+                {'pattern': r'api[_-]?key\s*=\s*["\'][^"\']{12,}["\']',
                  'type': 'hardcoded_api_key', 'severity': 'CRITICAL'},
-                {'pattern': r'(?:secret[_-]?key|SECRET_KEY)\s*=\s*["\'][^"\']{4,}["\']',
+                {'pattern': r'(?:secret[_-]?key|SECRET_KEY)\s*=\s*["\'][^"\']{8,}["\']',
                  'type': 'hardcoded_secret', 'severity': 'CRITICAL'},
-                {'pattern': r'(?:auth[_-]?)?token\s*=\s*["\'][^"\']{8,}["\']',
+                # token requires 20+ chars (short tokens are usually UUIDs/placeholders)
+                {'pattern': r'(?:auth[_-]?)?token\s*=\s*["\'][^"\']{20,}["\']',
                  'type': 'hardcoded_token', 'severity': 'CRITICAL'},
                 {'pattern': r'aws[_-]?(?:access[_-]?key|secret)\s*=\s*["\']',
                  'type': 'hardcoded_aws_key', 'severity': 'CRITICAL'},
@@ -137,8 +150,10 @@ class ComprehensiveScanner:
 
             # ── A05: Misconfiguration ─────────────────────────────────────
             'misconfiguration': [
+                # DEBUG=True — see _is_dev_settings_file: skips local/dev settings files
                 {'pattern': r'DEBUG\s*=\s*True', 'type': 'debug_enabled', 'severity': 'MEDIUM'},
-                {'pattern': r'ALLOWED_HOSTS\s*=\s*\[\s*["\']\\*["\']', 'type': 'wildcard_hosts', 'severity': 'HIGH'},
+                # Fixed regex: was \\* which never matched the literal asterisk
+                {'pattern': r"ALLOWED_HOSTS\s*=\s*\[\s*['\"]\*['\"]\s*\]", 'type': 'wildcard_hosts', 'severity': 'HIGH'},
                 {'pattern': r'CORS_ORIGIN_ALLOW_ALL\s*=\s*True', 'type': 'cors_wildcard', 'severity': 'MEDIUM'},
                 {'pattern': r'CORS_ALLOW_ALL_ORIGINS\s*=\s*True', 'type': 'cors_wildcard', 'severity': 'MEDIUM'},
                 {'pattern': r"Access-Control-Allow-Origin.*['\"]\*['\"", 'type': 'cors_wildcard', 'severity': 'MEDIUM'},
@@ -146,11 +161,10 @@ class ComprehensiveScanner:
 
             # ── A10: SSRF ─────────────────────────────────────────────────
             'ssrf': [
+                # Only flag when user input (request.*) reaches the HTTP call.
                 {'pattern': r'requests\.(get|post|put|delete)\s*\([^)]*request\.', 'type': 'ssrf', 'severity': 'HIGH'},
                 {'pattern': r'urllib\.(urlopen|request)\s*\([^)]*request\.', 'type': 'ssrf', 'severity': 'HIGH'},
                 {'pattern': r'httpx\.(get|post|put|delete)\s*\([^)]*request\.', 'type': 'ssrf', 'severity': 'HIGH'},
-                {'pattern': r'aiohttp\.ClientSession\s*\(', 'type': 'ssrf', 'severity': 'MEDIUM'},
-                {'pattern': r'urllib3\.PoolManager', 'type': 'ssrf', 'severity': 'MEDIUM'},
             ],
 
             # ── A08: Deserialization ──────────────────────────────────────
@@ -512,7 +526,35 @@ class ComprehensiveScanner:
         if line_lower.startswith('import ') or line_lower.startswith('from '):
             return True
 
+        # DEBUG=True in dev/local settings files is expected and not a vulnerability
+        if 'debug' in line_lower and 'true' in line_lower and file_path is not None:
+            if self._is_dev_settings_file(file_path):
+                return True
+
+        # verify=False is only dangerous inside HTTP requests, not in SSL context creation
+        if 'verify' in line_lower and 'false' in line_lower:
+            # If the line has no HTTP client call token, it's probably a config/context
+            http_tokens = ['requests.', 'httpx.', 'urllib.', 'http.get', 'http.post',
+                          'session.get', 'session.post', '.get(', '.post(', '.put(', '.delete(']
+            if not any(tok in line_lower for tok in http_tokens):
+                return True
+
         return False
+
+    @staticmethod
+    def _is_dev_settings_file(file_path: Path) -> bool:
+        """Return True if the file is clearly a development/local settings file.
+
+        DEBUG=True in settings_dev.py or local_settings.py is intentional;
+        in settings.py (production default) it IS a vulnerability.
+        """
+        name = file_path.name.lower()
+        dev_indicators = [
+            'dev', 'local', 'test', 'staging', 'development',
+            'debug', 'sandbox', 'ci',
+        ]
+        # Match: settings_dev.py, local_settings.py, settings.dev.py, etc.
+        return any(ind in name for ind in dev_indicators)
 
     def _is_hardcoded_secret_fp(self, line: str, match: str, file_path: Path) -> bool:
         """Deep false positive detection specifically for hardcoded secret patterns.
@@ -602,12 +644,22 @@ class ComprehensiveScanner:
 
     def _is_weak_crypto_fp(self, line: str, lines: List[str], line_num: int) -> bool:
         """Check if weak crypto usage is actually for non-security purposes.
-        
+
         hashlib.md5() for checksums/caching/ETags is NOT a vulnerability.
         hashlib.md5() for password hashing IS a vulnerability.
+        Also filters out base64 integrity hashes in lock/manifest files.
         """
         line_lower = line.lower()
-        
+
+        # Skip base64 integrity hash lines (sha512-..., sha256-..., md5-...)
+        import re as _re
+        if _re.search(r'(sha\d+|md5)-[A-Za-z0-9+/=]{10,}', line_lower):
+            return True
+
+        # Skip very long base64 values (lock file data)
+        if _re.search(r'[A-Za-z0-9+/=]{40,}', line):
+            return True
+
         # Context: get ±3 lines for analysis
         start = max(0, line_num - 4)
         end = min(len(lines), line_num + 3)
