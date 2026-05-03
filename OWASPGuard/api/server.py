@@ -2091,7 +2091,7 @@ def _persist_scan_findings(
                 notes=f"Scan #{scan.id}",
             )
             db.add(event)
-            db.execute(scan_findings.insert().values(scan_id=scan.id, finding_id=existing.id))
+            db.execute(scan_findings.insert().prefix_with("OR IGNORE").values(scan_id=scan.id, finding_id=existing.id))
         else:
             # Check if this exact finding was IGNORED (by file+line+type)
             ignored = (
@@ -2105,7 +2105,7 @@ def _persist_scan_findings(
                 .first()
             )
             if ignored:
-                db.execute(scan_findings.insert().values(scan_id=scan.id, finding_id=ignored.id))
+                db.execute(scan_findings.insert().prefix_with("OR IGNORE").values(scan_id=scan.id, finding_id=ignored.id))
                 seen_keys.add(key)
                 continue
 
@@ -2180,7 +2180,7 @@ def _persist_scan_findings(
                 notes=f"Scan #{scan.id}",
             )
             db.add(event)
-            db.execute(scan_findings.insert().values(scan_id=scan.id, finding_id=row.id))
+            db.execute(scan_findings.insert().prefix_with("OR IGNORE").values(scan_id=scan.id, finding_id=row.id))
 
     # Mark FIXED: existing OPEN findings NOT seen
     for key, ef in existing_map.items():
@@ -2193,7 +2193,7 @@ def _persist_scan_findings(
             db.add(event)
 
     repo.last_scan = now
-    db.commit()
+    _commit_with_retry(db)
     return scan.id
 
 
@@ -2593,43 +2593,88 @@ def _finding_to_review_dict(f: "Finding") -> dict:
     }
 
 
-def _run_ai_review_task(admin_id: int, mode: str = "full", threshold: float = None):
-    """
-    Background thread: re-evaluate every OPEN finding through the full Ollama pipeline.
 
-    mode = "full"         → review ALL open findings
-    mode = "auto_triage"  → only findings whose composite score < threshold
+def _commit_with_retry(db, max_retries=5, base_delay=0.5):
+    """Commit a SQLAlchemy session with exponential-backoff retry for SQLite lock errors."""
+    import time as _t
+    for attempt in range(max_retries):
+        try:
+            db.commit()
+            return
+        except Exception as exc:
+            if "locked" in str(exc).lower() and attempt < max_retries - 1:
+                wait = base_delay * (2 ** attempt)
+                log.warning("[AIReview] DB locked, retry %d/%d in %.1fs", attempt+1, max_retries, wait)
+                db.rollback()
+                _t.sleep(wait)
+            else:
+                raise
+
+def _run_ai_review_task(admin_id: int, mode: str = "full", threshold: float = None, workers: int = 4):
     """
-    from OWASPGuard.api.db import SessionLocal
-    db = SessionLocal()
+    Background thread: re-evaluate OPEN findings through a 2-stage pipeline.
+
+    Stage 1 — Heuristic fast-pass (synchronous, instant):
+        Every finding runs through _is_obvious_false_positive().
+        Clear FPs are committed immediately without touching Ollama.
+        Findings already confirmed by Ollama (ai_verdict=FP, conf≥0.75)
+        are also fast-tracked without re-querying.
+
+    Stage 2 — Parallel Ollama verification (ThreadPoolExecutor, 4 workers):
+        Only ambiguous findings that passed Stage 1 are sent to phi3:mini.
+        Multiple findings are verified in parallel, dramatically improving
+        throughput from ~35s/finding sequential → ~35s per batch of 4.
+
+    mode = "full"         → all OPEN findings
+    mode = "auto_triage"  → only findings with composite score < threshold
+    """
+    import concurrent.futures
+
+    # ── IMMEDIATELY set "running" ─────────────────────────────────────────────
+    with _ai_review_lock:
+        _ai_review_state.update({
+            "status": "running", "mode": mode,
+            "progress": 0, "suppressed": 0, "kept": 0, "uncertain": 0,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "finished_at": None, "results": [], "error": None,
+        })
 
     if threshold is None:
         threshold = AI_REVIEW_THRESHOLD if _SCORER_AVAILABLE else 0.55
 
+    _FP_SUPPRESS_CONF = 0.75
+
+    db = None
     try:
-        with _ai_review_lock:
-            _ai_review_state.update({
-                "status": "running", "mode": mode,
-                "progress": 0, "suppressed": 0, "kept": 0, "uncertain": 0,
-                "started_at": datetime.now(timezone.utc).isoformat(),
-                "finished_at": None, "results": [], "error": None,
-            })
+        try:
+            from OWASPGuard.api.db import SessionLocal as _SL
+        except ImportError:
+            from api.db import SessionLocal as _SL
+        db = _SL()
 
         # ── Load open findings ────────────────────────────────────────────────
         open_findings = db.query(Finding).filter(Finding.status == VulnStatus.OPEN).all()
 
-        # ── Filter by confidence if auto_triage mode ──────────────────────────
-        if mode == "auto_triage" and _SCORER_AVAILABLE:
-            queue = []
-            for f in open_findings:
+        # ── Build queue (filter by confidence for auto_triage) ────────────────
+        # IMPORTANT: skip findings already AI-confirmed as FP — they don't need re-verification
+        queue = []
+        already_done = 0
+        for f in open_findings:
+            # Already confirmed as FP at high confidence? Skip re-verification.
+            if (f.ai_verdict == "FALSE_POSITIVE"
+                    and f.ai_confidence is not None
+                    and float(f.ai_confidence) >= _FP_SUPPRESS_CONF):
+                already_done += 1
+                continue
+
+            if mode == "auto_triage" and _SCORER_AVAILABLE:
                 d = _finding_to_review_dict(f)
                 score = compute_confidence_score(d)
-                if score < threshold:
-                    queue.append((f, score))
-        else:
-            # full mode: all open findings, compute score for reporting
-            queue = []
-            for f in open_findings:
+                if score >= threshold:
+                    already_done += 1
+                    continue  # above threshold — no re-verification needed
+                queue.append((f, score))
+            else:
                 d = _finding_to_review_dict(f) if _SCORER_AVAILABLE else {}
                 score = compute_confidence_score(d) if _SCORER_AVAILABLE else 0.50
                 queue.append((f, score))
@@ -2637,6 +2682,9 @@ def _run_ai_review_task(admin_id: int, mode: str = "full", threshold: float = No
         total = len(queue)
         with _ai_review_lock:
             _ai_review_state["total"] = total
+
+        log.info("[AIReview] %s — %d queued, %d skipped (already verified) threshold=%.2f",
+                 mode, total, already_done, threshold)
 
         if total == 0:
             with _ai_review_lock:
@@ -2647,59 +2695,50 @@ def _run_ai_review_task(admin_id: int, mode: str = "full", threshold: float = No
                 })
             return
 
-        # ── Ensure Ollama is available ────────────────────────────────────────
-        ollama_ok = _ensure_ollama_running() if _SCORER_AVAILABLE else False
-        log.info("[AIReview] Starting %s review — %d findings queued, ollama=%s", mode, total, ollama_ok)
+        # ── Check Ollama (quick, 2s max) ──────────────────────────────────────
+        ollama_ok = False
+        if _SCORER_AVAILABLE:
+            try:
+                import ollama as _ol
+                _ol.list()
+                ollama_ok = True
+            except Exception:
+                try:
+                    import subprocess as _sp, time as _t
+                    _sp.Popen(["ollama", "serve"], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+                    _t.sleep(2)
+                    import ollama as _ol2
+                    _ol2.list()
+                    ollama_ok = True
+                except Exception:
+                    pass
+
+        log.info("[AIReview] ollama_ok=%s workers=%d", ollama_ok, workers)
 
         now = datetime.now(timezone.utc)
         suppressed = kept = uncertain = 0
         recent_results = []
-        _FP_AUTO_IGNORE_THRESHOLD = 0.75  # suppress only if AI is ≥75% confident it's FP
 
-        for idx, (f, pre_score) in enumerate(queue):
-            fdict = _finding_to_review_dict(f)
-            result_entry = {
+        # Thread-safe counter for parallel progress tracking
+        import threading as _th
+        _counter_lock = _th.Lock()
+        done_count = [0]  # mutable list for closure
+
+        def _apply_verdict_to_db(f, verdict, confidence, reasoning, pre_score, mode_str):
+            """Apply a verdict to the DB record. Called from main thread after parallel results."""
+            entry = {
                 "id": f.id,
                 "file_path": f.file_path or "",
                 "vuln_type": f.vuln_type or "",
                 "severity": f.severity or "MEDIUM",
                 "pre_score": pre_score,
-                "verdict": None,
-                "confidence": None,
-                "reasoning": None,
+                "verdict": verdict,
+                "confidence": confidence,
+                "reasoning": reasoning,
                 "action": None,
             }
-
-            # ── Heuristic pre-screen: skip definitive FPs directly ────────────
-            if _SCORER_AVAILABLE and _is_obvious_false_positive(fdict):
-                verdict    = "FALSE_POSITIVE"
-                confidence = 0.92
-                reasoning  = "Heuristic pre-screen: finding matches a definitive false-positive pattern (lock file, hash line, comment, env-var read, test file)."
-            elif ollama_ok and _SCORER_AVAILABLE:
-                # ── Full Ollama re-verification ───────────────────────────────
-                prompt = _build_prompt(fdict)
-                raw    = _call_ollama("phi3:mini", prompt)
-                parsed = _parse_json_response(raw)
-
-                if not parsed or "verdict" not in parsed:
-                    # Ollama returned garbage — fall back to heuristics
-                    parsed = _heuristic_classify(fdict)
-
-                verdict    = parsed.get("verdict", "UNCERTAIN")
-                confidence = float(parsed.get("confidence", 0.50))
-                reasoning  = (parsed.get("reasoning") or "")[:500]
-            else:
-                # ── Heuristic fallback (Ollama unavailable) ───────────────────
-                parsed     = _heuristic_classify(fdict) if _SCORER_AVAILABLE else {"verdict": "UNCERTAIN", "confidence": 0.30, "reasoning": "Ollama unavailable; heuristic fallback."}
-                verdict    = parsed.get("verdict", "UNCERTAIN")
-                confidence = float(parsed.get("confidence", 0.30))
-                reasoning  = (parsed.get("reasoning") or "")[:500]
-
-            result_entry.update({"verdict": verdict, "confidence": confidence, "reasoning": reasoning})
-
-            # ── Apply verdict to DB ───────────────────────────────────────────
-            if verdict == "FALSE_POSITIVE" and confidence >= _FP_AUTO_IGNORE_THRESHOLD:
-                reason_text = f"[AI Review/{mode}] {reasoning or 'AI confirmed false positive'} (confidence={confidence:.0%})"
+            if verdict == "FALSE_POSITIVE" and confidence >= _FP_SUPPRESS_CONF:
+                reason_text = f"[AI Review/{mode_str}] {reasoning or 'AI confirmed FP'} (conf={confidence:.0%})"
                 f.status          = VulnStatus.IGNORED
                 f.ignore_category = IgnoreCategory.FALSE_POSITIVE
                 f.ignore_reason   = reason_text[:1000]
@@ -2715,47 +2754,154 @@ def _run_ai_review_task(admin_id: int, mode: str = "full", threshold: float = No
                     user_id=admin_id,
                     notes=reason_text[:500],
                 ))
-                suppressed += 1
-                result_entry["action"] = "suppressed"
+                entry["action"] = "suppressed"
+                return entry, "suppressed"
             elif verdict == "UNCERTAIN":
-                # Mark for human review, leave OPEN
                 f.verification_status = "NEEDS_REVIEW"
                 f.ai_verdict          = verdict
                 f.ai_confidence       = confidence
                 f.ai_reasoning        = reasoning
-                uncertain += 1
-                result_entry["action"] = "needs_review"
+                entry["action"] = "needs_review"
+                return entry, "uncertain"
             else:
-                # TRUE_POSITIVE or low-confidence FP → keep open, update AI fields
                 f.ai_verdict          = verdict
                 f.ai_confidence       = confidence
                 f.ai_reasoning        = reasoning
                 f.verification_status = "AI_VERIFIED"
-                kept += 1
-                result_entry["action"] = "kept_open"
+                entry["action"] = "kept_open"
+                return entry, "kept"
 
-            recent_results.append(result_entry)
+        def _ollama_verify_one(finding_id_fdict_score):
+            """Worker function: runs in thread pool. Returns (fid, verdict, conf, reasoning)."""
+            fid, fdict, pre_score = finding_id_fdict_score
+            try:
+                prompt = _build_prompt(fdict)
+                raw    = _call_ollama("phi3:mini", prompt)
+                parsed = _parse_json_response(raw)
+                if not parsed or "verdict" not in parsed:
+                    parsed = _heuristic_classify(fdict) if _SCORER_AVAILABLE else {}
+            except Exception as e:
+                log.warning("[AIReview] Ollama failed for finding %s: %s", fid, e)
+                parsed = _heuristic_classify(fdict) if _SCORER_AVAILABLE else {}
+            return (
+                fid,
+                parsed.get("verdict", "UNCERTAIN"),
+                float(parsed.get("confidence", 0.50)),
+                (parsed.get("reasoning") or "")[:500],
+            )
 
-            # Commit every 25 and update progress
-            if (idx + 1) % 25 == 0:
-                db.commit()
-                with _ai_review_lock:
-                    _ai_review_state["progress"] = idx + 1
-                    _ai_review_state["suppressed"] = suppressed
-                    _ai_review_state["kept"] = kept
-                    _ai_review_state["uncertain"] = uncertain
-                    _ai_review_state["results"] = recent_results[-50:]
+        # ── STAGE 1: Heuristic fast-pass (synchronous, instant) ──────────────
+        heuristic_queue  = []   # needs Ollama
+        immediate_results = []   # resolved by heuristic alone
+        fid_to_finding = {f.id: (f, score) for f, score in queue}
 
-        db.commit()
+        for f, pre_score in queue:
+            fdict = _finding_to_review_dict(f)
+            if _SCORER_AVAILABLE and _is_obvious_false_positive(fdict):
+                entry, action = _apply_verdict_to_db(
+                    f, "FALSE_POSITIVE", 0.92,
+                    "Heuristic: definitive FP (lock file / hash / comment / env-var / test file).",
+                    pre_score, mode,
+                )
+                immediate_results.append(entry)
+                if action == "suppressed": suppressed += 1
+                elif action == "uncertain": uncertain += 1
+                else: kept += 1
+            else:
+                heuristic_queue.append((f.id, fdict, pre_score))
+
+        # Commit Stage 1 results immediately
+        if immediate_results:
+            _commit_with_retry(db)
+            recent_results.extend(immediate_results[-50:])
+            done_count[0] = len(immediate_results)
+            with _ai_review_lock:
+                _ai_review_state["progress"]   = done_count[0]
+                _ai_review_state["suppressed"] = suppressed
+                _ai_review_state["kept"]       = kept
+                _ai_review_state["uncertain"]  = uncertain
+                _ai_review_state["results"]    = recent_results[-50:]
+
+        log.info("[AIReview] Stage 1 done — %d heuristic, %d to Ollama",
+                 len(immediate_results), len(heuristic_queue))
+
+        # ── STAGE 2: Parallel Ollama verification ─────────────────────────────
+        if heuristic_queue:
+            if not ollama_ok:
+                # Ollama unavailable — fall back to heuristic for all remaining
+                for fid, fdict, pre_score in heuristic_queue:
+                    f = fid_to_finding[fid][0]
+                    if _SCORER_AVAILABLE:
+                        parsed = _heuristic_classify(fdict)
+                    else:
+                        parsed = {"verdict": "UNCERTAIN", "confidence": 0.30, "reasoning": "Ollama unavailable."}
+                    entry, action = _apply_verdict_to_db(
+                        f, parsed.get("verdict", "UNCERTAIN"),
+                        float(parsed.get("confidence", 0.30)),
+                        (parsed.get("reasoning") or "")[:500],
+                        pre_score, mode,
+                    )
+                    recent_results.append(entry)
+                    if action == "suppressed": suppressed += 1
+                    elif action == "uncertain": uncertain += 1
+                    else: kept += 1
+                    done_count[0] += 1
+
+                    with _ai_review_lock:
+                        _ai_review_state["progress"]   = done_count[0]
+                        _ai_review_state["suppressed"] = suppressed
+                        _ai_review_state["kept"]       = kept
+                        _ai_review_state["uncertain"]  = uncertain
+                        _ai_review_state["results"]    = recent_results[-50:]
+
+                    if done_count[0] % 5 == 0:
+                        _commit_with_retry(db)
+            else:
+                # Parallel Ollama verification with `workers` threads
+                batch_size = workers * 3  # submit batches to avoid memory overload
+                ol_pending = list(heuristic_queue)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    while ol_pending:
+                        batch = ol_pending[:batch_size]
+                        ol_pending = ol_pending[batch_size:]
+
+                        futures = {pool.submit(_ollama_verify_one, item): item for item in batch}
+                        for future in concurrent.futures.as_completed(futures):
+                            item = futures[future]
+                            fid  = item[0]
+                            pre_score = item[2]
+                            f = fid_to_finding[fid][0]
+                            try:
+                                fid_r, verdict, confidence, reasoning = future.result()
+                            except Exception as fe:
+                                log.warning("[AIReview] Future failed for %s: %s", fid, fe)
+                                verdict, confidence, reasoning = "UNCERTAIN", 0.30, "Worker error."
+
+                            entry, action = _apply_verdict_to_db(
+                                f, verdict, confidence, reasoning, pre_score, mode)
+                            recent_results.append(entry)
+                            if action == "suppressed": suppressed += 1
+                            elif action == "uncertain": uncertain += 1
+                            else: kept += 1
+                            done_count[0] += 1
+
+                            with _ai_review_lock:
+                                _ai_review_state["progress"]   = done_count[0]
+                                _ai_review_state["suppressed"] = suppressed
+                                _ai_review_state["kept"]       = kept
+                                _ai_review_state["uncertain"]  = uncertain
+                                _ai_review_state["results"]    = recent_results[-50:]
+
+                        _commit_with_retry(db)  # commit after each batch with lock retry
+
+        _commit_with_retry(db)
 
         with _ai_review_lock:
             _ai_review_state.update({
                 "status": "done",
-                "progress": total,
-                "total": total,
-                "suppressed": suppressed,
-                "kept": kept,
-                "uncertain": uncertain,
+                "progress": total, "total": total,
+                "suppressed": suppressed, "kept": kept, "uncertain": uncertain,
                 "finished_at": datetime.now(timezone.utc).isoformat(),
                 "results": recent_results[-50:],
             })
@@ -2770,12 +2916,15 @@ def _run_ai_review_task(admin_id: int, mode: str = "full", threshold: float = No
                 "finished_at": datetime.now(timezone.utc).isoformat(),
             })
     finally:
-        db.close()
+        if db is not None:
+            db.close()
+
 
 
 class AIReviewRequest(BaseModel):
     mode: str = "full"                    # "full" | "auto_triage"
     threshold: Optional[float] = None     # override default 0.55
+    workers: int = 4                      # parallel Ollama workers (1-8)
 
 
 @app.post("/api/ai-review/start")
@@ -2810,11 +2959,11 @@ def start_ai_review(
 
     t = threading.Thread(
         target=_run_ai_review_task,
-        args=(current_user.id, body.mode, threshold),
+        args=(current_user.id, body.mode, threshold, max(1, min(8, body.workers))),
         daemon=True,
     )
     t.start()
-    return {"message": f"AI review ({body.mode}) started", "status": "running"}
+    return {"message": f"AI review ({body.mode}) started with {body.workers} workers", "status": "running"}
 
 
 @app.get("/api/ai-review/status")

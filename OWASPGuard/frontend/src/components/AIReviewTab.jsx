@@ -111,7 +111,8 @@ export function AIReviewTab({ authToken, userRole }) {
   const [statsLoading, setStatsLoading] = useState(true)
   const [reviewState, setReviewState] = useState(null)
   const [threshold, setThreshold]   = useState(0.55)
-  const [msg, setMsg]               = useState(null)   // { type: 'ok'|'err', text }
+  const [workers, setWorkers]       = useState(4)
+  const [msg, setMsg]               = useState(null)
   const pollRef = useRef(null)
 
   // ── Load stats on mount ──────────────────────────────────────────────────
@@ -169,7 +170,7 @@ export function AIReviewTab({ authToken, userRole }) {
     if (isRunning) return
     try {
       setReviewState({ status: 'starting', progress: 0, total: 0, suppressed: 0, kept: 0, uncertain: 0 })
-      await startAIReview(authToken, 'full', null)
+      await startAIReview(authToken, 'full', null, workers)
       startPoll()
     } catch (e) { flash('err', e.message) }
   }
@@ -178,7 +179,7 @@ export function AIReviewTab({ authToken, userRole }) {
     if (isRunning) return
     try {
       setReviewState({ status: 'starting', progress: 0, total: 0, suppressed: 0, kept: 0, uncertain: 0, mode: 'auto_triage' })
-      await startAIReview(authToken, 'auto_triage', threshold)
+      await startAIReview(authToken, 'auto_triage', threshold, workers)
       startPoll()
     } catch (e) { flash('err', e.message) }
   }
@@ -189,7 +190,7 @@ export function AIReviewTab({ authToken, userRole }) {
       await triggerAutoTriage(authToken)
       setReviewState({ status: 'starting', mode: 'auto_triage', progress: 0, total: 0, suppressed: 0, kept: 0, uncertain: 0 })
       startPoll()
-      flash('ok', 'Auto-triage started — low-confidence findings are being re-verified.')
+      flash('ok', `Auto-triage started — ${workers} parallel workers, threshold ${threshold.toFixed(2)}.`)
     } catch (e) { flash('err', e.message) }
   }
 
@@ -228,23 +229,34 @@ export function AIReviewTab({ authToken, userRole }) {
             <span className="air-progress-title">
               {isRunning ? (
                 <><span className="air-pulse" />
-                  {reviewState.mode === 'auto_triage' ? 'Auto-Triage' : 'Full AI Review'} in Progress</>
+                  {reviewState.total === 0
+                    ? 'Scoring findings…'
+                    : reviewState.mode === 'auto_triage' ? 'Auto-Triage in Progress' : 'Full AI Review in Progress'}
+                </>
               ) : reviewState.status === 'done' ? '✓ Review Complete'
                 : reviewState.status === 'error' ? '⚠ Review Failed'
                 : 'Starting…'}
             </span>
-            <span className="air-progress-pct">{isRunning ? `${progress}%` : ''}</span>
+            <span className="air-progress-pct">
+              {isRunning && reviewState.total > 0 ? `${progress}%` : ''}
+            </span>
           </div>
 
           {isRunning && (
             <div className="air-prog-bar-bg">
-              <div className="air-prog-bar-fill" style={{ width: `${progress || 3}%` }} />
+              <div
+                className={`air-prog-bar-fill${reviewState.total === 0 ? ' air-prog-indeterminate' : ''}`}
+                style={{ width: reviewState.total > 0 ? `${progress || 1}%` : '100%' }}
+              />
             </div>
           )}
 
           <div className="air-progress-meta">
-            {reviewState.total > 0 && (
+            {reviewState.total > 0 && isRunning && (
               <span>{reviewState.progress} / {reviewState.total} findings checked</span>
+            )}
+            {reviewState.total === 0 && isRunning && (
+              <span>Computing confidence scores for all open findings…</span>
             )}
           </div>
 
@@ -290,9 +302,9 @@ export function AIReviewTab({ authToken, userRole }) {
               <div className="air-trigger-body">
                 <div className="air-trigger-name">Deep AI History Review</div>
                 <div className="air-trigger-desc">
-                  Sends <strong>every</strong> open finding through the full Ollama pipeline.
-                  FPs confirmed at ≥75% confidence are auto-ignored with reasoning logged.
-                  UNCERTAIN findings are flagged for human review.
+                  Sends <strong>every</strong> open finding through the 2-stage pipeline:
+                  instant heuristic pre-filter, then parallel Ollama for ambiguous findings.
+                  FPs at ≥75% confidence are auto-ignored. UNCERTAIN findings are flagged.
                 </div>
               </div>
               <button
@@ -313,7 +325,7 @@ export function AIReviewTab({ authToken, userRole }) {
                 <div className="air-trigger-name">Smart Auto-Triage</div>
                 <div className="air-trigger-desc">
                   Only processes findings whose composite confidence score falls below the threshold.
-                  Faster than a full review — ideal for post-scan cleanup.
+                  Skips already-confirmed FPs. Ideal for post-scan cleanup.
                 </div>
                 <div className="air-threshold-row">
                   <label className="air-threshold-label">Threshold: <strong>{threshold.toFixed(2)}</strong></label>
@@ -338,6 +350,27 @@ export function AIReviewTab({ authToken, userRole }) {
                   ? <><span className="air-spin-sm" /> Running…</>
                   : 'Run Auto-Triage'}
               </button>
+            </div>
+          </div>
+
+          {/* Shared Workers Slider */}
+          <div className="air-workers-row">
+            <div className="air-workers-label">
+              <span>⚡ Parallel Workers</span>
+              <strong className="air-workers-value">{workers}</strong>
+              <span className="air-workers-hint">
+                — {workers} Ollama calls run simultaneously (~{workers}× faster than sequential)
+              </span>
+            </div>
+            <input
+              type="range" min="1" max="8" step="1"
+              value={workers}
+              onChange={e => setWorkers(parseInt(e.target.value))}
+              className="air-slider"
+              disabled={isRunning}
+            />
+            <div className="air-slider-labels">
+              <span>1 (safe)</span><span>8 (max)</span>
             </div>
           </div>
         </div>

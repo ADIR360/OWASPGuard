@@ -6958,3 +6958,48 @@ strong, b {
 @keyframes airFadeIn  { from { opacity:0; } to { opacity:1; } }
 @keyframes airSlideIn { from { opacity:0; transform: translateY(-6px); } to { opacity:1; transform: translateY(0); } }
 @keyframes airShimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+
+/* ── Indeterminate progress bar (scoring phase) ── */
+.air-prog-indeterminate {
+  width: 100% !important;
+  background: linear-gradient(90deg,
+    transparent 0%, rgba(99,102,241,0.7) 40%, rgba(129,140,248,0.9) 50%, rgba(99,102,241,0.7) 60%, transparent 100%);
+  background-size: 200% 100%;
+  animation: airIndeterminate 1.4s ease-in-out infinite;
+}
+@keyframes airIndeterminate {
+  0%   { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+/* ── Workers slider row ── */
+.air-workers-row {
+  background: rgba(99,102,241,0.06);
+  border: 1px solid rgba(99,102,241,0.15);
+  border-radius: 12px;
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+.air-workers-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.83rem;
+  color: #94a3b8;
+  flex-wrap: wrap;
+}
+.air-workers-value {
+  color: #818cf8;
+  font-size: 1rem;
+  font-weight: 800;
+  min-width: 18px;
+  text-align: center;
+}
+.air-workers-hint {
+  font-size: 0.78rem;
+  color: #475569;
+  font-style: italic;
+}

@@ -17,10 +17,31 @@ from sqlalchemy.orm import declarative_base, sessionmaker, relationship
 # ---------------------------------------------------------------------------
 _DB_DIR = os.path.dirname(os.path.abspath(__file__))
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{_DB_DIR}/owaspguard.db")
+_is_sqlite = "sqlite" in DATABASE_URL
+
 engine = create_engine(
     DATABASE_URL,
-    connect_args={"check_same_thread": False} if "sqlite" in DATABASE_URL else {},
+    connect_args={
+        "check_same_thread": False,
+        "timeout": 30,          # wait up to 30s before raising "database is locked"
+    } if _is_sqlite else {},
+    pool_pre_ping=True,
 )
+
+# Enable WAL mode — allows concurrent reads alongside a single writer,
+# dramatically reducing "database is locked" errors in multi-threaded servers.
+if _is_sqlite:
+    from sqlalchemy import event as _sa_event
+
+    @_sa_event.listens_for(engine, "connect")
+    def _set_sqlite_pragmas(dbapi_conn, _rec):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.execute("PRAGMA synchronous=NORMAL")  # safe + faster with WAL
+        cur.execute("PRAGMA busy_timeout=30000")  # 30s in ms (belt-and-suspenders)
+        cur.execute("PRAGMA cache_size=-65536")   # 64 MB page cache
+        cur.close()
+
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 

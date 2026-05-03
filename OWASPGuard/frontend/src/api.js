@@ -259,9 +259,9 @@ async function getAIReviewStats(authToken) {
  * mode: 'full' (all findings) | 'auto_triage' (low-confidence only)
  * threshold: optional confidence cutoff override (default 0.55)
  */
-async function startAIReview(authToken, mode = 'full', threshold = null) {
+async function startAIReview(authToken, mode = 'full', threshold = null, workers = 4) {
   const base = getApiBase()
-  const body = { mode }
+  const body = { mode, workers: Math.max(1, Math.min(8, workers)) }
   if (threshold !== null) body.threshold = threshold
   const res = await fetch(`${base}/ai-review/start`, {
     method: 'POST',
