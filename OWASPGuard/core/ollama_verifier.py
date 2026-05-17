@@ -21,7 +21,8 @@ _DEFAULT_MODEL = "phi3:mini"
 _MIN_ML_CONFIDENCE = 0.30    # verify findings above this ML score (or no ML score)
 _MAX_FINDINGS     = 60       # safety cap — cap raised earlier but now we parallelize
 _FP_SUPPRESS_THRESHOLD = 0.75  # suppress if AI says FP with >= 75% confidence
-_PARALLEL_WORKERS = 2        # Ollama is single-threaded; 2 keeps queue warm without thrashing
+_PARALLEL_WORKERS = 4        # default; overridden per-call via max_workers arg
+_AI_LEARN_THRESHOLD = 0.80   # min confidence for auto-feeding FP verdict to FP engine
 
 
 # ---------------------------------------------------------------------------
@@ -292,7 +293,7 @@ def _call_ollama(model: str, prompt: str) -> str:
             model=model,
             messages=[{"role": "user", "content": prompt}],
             format="json",
-            options={"temperature": 0.05, "num_predict": 320, "num_ctx": 4096},
+            options={"temperature": 0.05, "num_predict": 150, "num_ctx": 3072},
         )
         return resp["message"]["content"]
     except Exception as exc:
@@ -350,153 +351,36 @@ function and flows unsanitized to the sink in the last function.
         meta_parts.append(f"  CVE/GHSA     : {cve_id}")
     extra_meta = "\n".join(meta_parts)
 
-    return f"""You are a Principal Application Security Engineer with 15+ years of experience in vulnerability assessment, penetration testing, and secure code review. You have deep expertise in OWASP Top 10, CWE taxonomy, and real-world exploitation techniques.
+    return f"""You are a Principal AppSec Engineer. Determine if this security finding is TRUE_POSITIVE, FALSE_POSITIVE, or UNCERTAIN. Be concise and accurate.
 
-You are performing a per-finding security code review for OWASPGuard, an automated SAST platform. Your role is critical: you are the final human-equivalent judge that determines whether each automated finding is a real vulnerability or a false positive. Your accuracy directly impacts developer trust in the tool.
-
-═══════════════════════════════════════════════════════════════
-FINDING UNDER REVIEW
-═══════════════════════════════════════════════════════════════
-  File         : {file_path}:{line_num}
-  Type         : {vuln_type}
-  Severity     : {severity}
-  OWASP        : {owasp}
-  Description  : {description}
-  ML Confidence: {ml_str}
+FINDING:
+  File: {file_path}:{line_num} | Type: {vuln_type} | Severity: {severity}
+  OWASP: {owasp} | ML Conf: {ml_str}
+  Description: {description}
 {extra_meta}
 {chain_block}
-═══════════════════════════════════════════════════════════════
-CODE CONTEXT (surrounding lines — up to 70 lines)
-═══════════════════════════════════════════════════════════════
+CODE:
 ```
-{snippet[:6000] if snippet else '(No code available — this may be a dependency or configuration finding)'}
+{snippet[:3000] if snippet else '(No code — dependency/config finding)'}
 ```
 
-═══════════════════════════════════════════════════════════════
-YOUR ANALYSIS METHODOLOGY
-═══════════════════════════════════════════════════════════════
+ANALYSIS RULES:
+1. SOURCE: Is there user-controlled input? (request params, cookies, file uploads, URL segments)
+2. SINK: Is there a dangerous operation? (SQL exec, OS cmd, innerHTML, pickle.loads, open() with user path)
+3. FLOW: Does input reach sink WITHOUT sanitization? (parameterized queries, escaping, ORM = SAFE)
+4. CONTEXT: Is this test/mock/example/dead code? Lock file or data file (not executable code)?
 
-Perform the following analysis IN ORDER. Each step must inform your final verdict:
+VERDICT RULES:
+- TRUE_POSITIVE: All of: user input → no sanitization → dangerous sink → reachable in production
+- FALSE_POSITIVE: ANY broken link (no input, sanitized, framework protection, non-code file, lock file)
+- UNCERTAIN: Cannot determine from code context alone
 
-STEP 1 — SOURCE IDENTIFICATION:
-  • Identify every SOURCE of user-controlled input in the code context
-  • Sources include: request parameters (query, body, headers, cookies), file uploads,
-    database reads that originated from user input, environment variables in some contexts,
-    URL path segments, WebSocket messages, deserialized data
-  • If there is NO user-controlled source visible in the code → strong FP signal
+CONTEXT WARNING: If code is a JSON/YAML/lock file, hash value, or non-executable data → FALSE_POSITIVE.
+SAST has 30-60% FP rate — be accurate, not biased toward TP. Quote specific line as evidence.
 
-STEP 2 — SINK IDENTIFICATION:
-  • Identify the dangerous SINK (the operation that could cause harm)
-  • Sinks by vulnerability type:
-    - Injection (SQLi/CMDi): cursor.execute(), os.system(), subprocess.*, eval(), exec()
-    - XSS: innerHTML, document.write(), template rendering without escaping
-    - Path Traversal: open(), os.path.join() with user input, file read/write
-    - SSRF: requests.get(), urllib.urlopen(), fetch() with user-controlled URL
-    - Deserialization: pickle.loads(), yaml.load(), JSON.parse() of untrusted data
-    - Crypto: md5(), sha1(), DES, RC4, Math.random() for security purposes
-  • If there is NO dangerous sink → strong FP signal
-
-STEP 3 — DATA FLOW ANALYSIS (Taint Tracking):
-  • Trace the data flow from SOURCE to SINK through every intermediate step
-  • Check for SANITIZERS, VALIDATORS, or TRANSFORMATIONS along the path:
-    - SQL: parameterized queries (%s with args tuple, ?, SQLAlchemy ORM, Django ORM)
-    - XSS: html.escape(), markupsafe.escape(), template auto-escaping (Jinja2, React JSX)
-    - Command: shlex.quote(), subprocess with list args (NOT shell=True), allowlists
-    - Path: os.path.basename(), os.path.realpath() + startswith() check, chroot
-    - SSRF: URL allowlists, domain validation, requests to hardcoded URLs only
-  • ONE effective sanitizer on the data path = FALSE POSITIVE
-
-STEP 4 — CONTEXT & REACHABILITY:
-  • Is this code in a test file, mock, example, documentation, or dead code?
-  • Is the function actually called in the application's execution path?
-  • Does the framework provide built-in protections? (Django ORM = no SQLi, React JSX = no XSS)
-  • Are there middleware, decorators, or global filters that sanitize input?
-
-STEP 5 — SPECIAL CASES:
-  • Hardcoded secrets: Is the "secret" actually a placeholder, example, or test fixture?
-  • Weak crypto: Is the weak algorithm used for security (BAD) or just checksums/caching (OK)?
-  • SCA/Dependencies: Does the installed version actually fall within the affected range?
-  • CI/CD issues: Is the dangerous pattern actually exposed to untrusted input in practice?
-  • IaC issues: Is this a development/local config or a production deployment?
-
-═══════════════════════════════════════════════════════════════
-VERDICT CRITERIA (strict rules you MUST follow)
-═══════════════════════════════════════════════════════════════
-
-TRUE_POSITIVE — ALL of these must be true:
-  ✓ User-controlled input flows to a dangerous sink
-  ✓ No effective sanitization exists on the data path
-  ✓ The code path is reachable in production
-  ✓ Exploitation would cause real security impact
-
-FALSE_POSITIVE — MUST have CLEAR evidence for at least one:
-  ✗ No user-controlled input reaches the sink AND no hardcoded secret present
-  ✗ Effective sanitization/validation is PROVEN present (parameterized queries, escaping, etc.)
-  ✗ The code is in test files or mock fixtures (NOT just example-looking code)
-  ✗ Framework provides DOCUMENTED built-in protection (e.g., Django ORM for SQLi, React JSX for XSS)
-
-IMPORTANT: Do NOT classify as FALSE_POSITIVE just because:
-  - The code "looks like" it might be safe
-  - You are unsure about the data flow
-  - The finding seems "minor"
-  - You cannot see the full call chain
-  When in doubt, lean toward TRUE_POSITIVE or UNCERTAIN.
-
-UNCERTAIN — Use ONLY when:
-  ? The code context is insufficient to determine data flow
-  ? The vulnerability depends on runtime configuration not visible in code
-  ? The finding spans multiple files and you can only see a fragment
-
-CONTEXT QUALITY WARNING
-═══════════════════════════════════════════════════════════════
-Before analysis, check: is the code context ABOVE actually executable source code
-(Python, JavaScript, etc.), or is it:
-  - A JSON/YAML data file, lock file, or package manifest?
-  - Minified or compiled code with no readable logic?
-  - Base64-encoded data, hashes, or binary content?
-  - Configuration data with no actual code execution?
-
-If YES to any of the above → the finding is almost certainly a FALSE_POSITIVE
-caused by the scanner pattern-matching text inside data values rather than
-real code. Set verdict=FALSE_POSITIVE and confidence≥0.85.
-
-═══════════════════════════════════════════════════════════════
-MANDATORY EVIDENCE RULE
-═══════════════════════════════════════════════════════════════
-Your reasoning field MUST quote at least one SPECIFIC LINE from the code context
-above. If you cannot point to a real line of code that proves your verdict,
-you do not have sufficient evidence and MUST use UNCERTAIN with confidence≤0.40.
-
-NEVER invent or paraphrase code that is not literally present in the context block.
-If the context is empty or non-executable, do NOT fabricate a code narrative.
-
-═══════════════════════════════════════════════════════════════
-VERDICT CALIBRATION
-═══════════════════════════════════════════════════════════════
-SAST scanners have a 30-60% false positive rate. Your job is ACCURATE classification,
-not confirmation. Do not favor TRUE_POSITIVE — treat each finding from first principles.
-When in doubt, UNCERTAIN is always correct and far better than a fabricated verdict.
-
-═══════════════════════════════════════════════════════════════
-CONFIDENCE CALIBRATION
-═══════════════════════════════════════════════════════════════
-  0.95-1.00 : Conclusive — clear exploit path OR clear safe pattern, no ambiguity
-  0.80-0.94 : Strong — high confidence with minor uncertainty about edge cases
-  0.60-0.79 : Moderate — reasonable assessment but missing some context
-  0.40-0.59 : Weak — limited code context, educated guess
-  0.00-0.39 : Very weak — insufficient information, near-random
-
-═══════════════════════════════════════════════════════════════
-RESPONSE FORMAT (respond with ONLY this JSON, nothing else)
-═══════════════════════════════════════════════════════════════
-{{
-  "verdict": "TRUE_POSITIVE",
-  "confidence": 0.92,
-  "reasoning": "One clear sentence explaining your verdict with specific code evidence. Example: 'User input from request.args[\"id\"] flows directly to cursor.execute() on line 42 with string formatting, bypassing parameterization.'"
-}}
-
-verdict must be exactly one of: TRUE_POSITIVE, FALSE_POSITIVE, UNCERTAIN
-Do NOT include any text before or after the JSON object."""
+Respond ONLY with this JSON:
+{{"verdict": "TRUE_POSITIVE", "confidence": 0.92, "reasoning": "one sentence with specific code evidence"}}
+verdict must be exactly: TRUE_POSITIVE, FALSE_POSITIVE, or UNCERTAIN"""
 
 
 def _parse_json_response(text: str) -> dict:
@@ -1067,6 +951,7 @@ def classify_findings_heuristic(findings: list[dict]) -> list[dict]:
 def verify_findings_with_ollama(
     findings: list[dict],
     model: str = _DEFAULT_MODEL,
+    max_workers: int = None,
 ) -> list[dict]:
     """
     Verify each finding individually with Ollama phi3:mini.
@@ -1224,6 +1109,22 @@ def verify_findings_with_ollama(
         finding["ai_reasoning"]        = reasoning
         finding["verification_status"] = "AI_VERIFIED"
 
+        # ── Auto-learn: feed high-confidence FP verdicts into the FP engine ──
+        if verdict == "FALSE_POSITIVE" and confidence >= _AI_LEARN_THRESHOLD:
+            try:
+                from core.fp_feedback_engine import record_fp_feedback as _rfp
+                from api.db import SessionLocal as _SL
+                _db = _SL()
+                try:
+                    _rfp(finding, user_id=0, reason=f"[AI-auto] {reasoning[:200]}", db=_db)
+                    _db.commit()
+                except Exception:
+                    _db.rollback()
+                finally:
+                    _db.close()
+            except Exception as _le:
+                log.debug("[Ollama] FP auto-learn failed: %s", _le)
+
         verdict_icon = {"TRUE_POSITIVE": "🔴 TP", "FALSE_POSITIVE": "🟢 FP", "UNCERTAIN": "🟡 ?"}.get(verdict, "?")
         short_reason = (reasoning[:120] + "…") if len(reasoning) > 120 else reasoning
         print(f"  [AI {index}/{total}] {verdict_icon} ({confidence:.0%}) — {short_reason}")
@@ -1231,9 +1132,10 @@ def verify_findings_with_ollama(
         return finding
 
     # ── Parallel execution ────────────────────────────────────────────────────
-    # Ollama is single-threaded; _PARALLEL_WORKERS=2 keeps the GPU/CPU fed
-    # while one call is serializing I/O, another is being decoded.
-    with ThreadPoolExecutor(max_workers=_PARALLEL_WORKERS) as pool:
+    # max_workers overrides the module default; caller can pass 4-8 for faster scans.
+    _workers = max_workers if max_workers and max_workers > 0 else _PARALLEL_WORKERS
+    log.info("[Ollama] Using %d parallel workers", _workers)
+    with ThreadPoolExecutor(max_workers=_workers) as pool:
         future_to_finding = {
             pool.submit(_verify_one, f, i): f
             for i, f in enumerate(candidates, 1)

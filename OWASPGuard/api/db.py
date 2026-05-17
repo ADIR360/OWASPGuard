@@ -172,18 +172,19 @@ class User(Base):
 
 class Repository(Base):
     __tablename__ = "repositories"
-    id             = Column(Integer, primary_key=True, index=True)
-    name           = Column(String, unique=True, nullable=False)
-    url            = Column(String, nullable=False)
-    platform       = Column(String, default="github")
-    active         = Column(Boolean, default=True)
-    created_at     = Column(DateTime, default=lambda: datetime.now(timezone.utc))
-    last_scan      = Column(DateTime, nullable=True)
-    github_token   = Column(String, nullable=True)       # PAT for private repos
-    webhook_secret = Column(String, nullable=True)       # webhook signature secret
-    scan_interval  = Column(Integer, default=28800)      # seconds between auto-scans (8 hours)
-    scans          = relationship("Scan", back_populates="repository", cascade="all, delete")
-    assigned_users = relationship("User", secondary=user_repo_access, back_populates="assigned_repos")
+    id                  = Column(Integer, primary_key=True, index=True)
+    name                = Column(String, unique=True, nullable=False)
+    url                 = Column(String, nullable=False)
+    platform            = Column(String, default="github")
+    active              = Column(Boolean, default=True)
+    created_at          = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    last_scan           = Column(DateTime, nullable=True)
+    github_token        = Column(String, nullable=True)       # PAT for private repos
+    webhook_secret      = Column(String, nullable=True)       # webhook signature secret
+    scan_interval       = Column(Integer, default=28800)      # seconds between auto-scans (8 hours)
+    last_scanned_commit = Column(String, nullable=True)       # HEAD SHA at last scan
+    scans               = relationship("Scan", back_populates="repository", cascade="all, delete")
+    assigned_users      = relationship("User", secondary=user_repo_access, back_populates="assigned_repos")
 
 
 class Scan(Base):
@@ -233,6 +234,7 @@ class Finding(Base):
     ai_verdict        = Column(String, nullable=True)
     ai_confidence     = Column(Float, nullable=True)
     ai_reasoning      = Column(Text, nullable=True)
+    gnn_score         = Column(Float, nullable=True)   # GNN TP probability 0-1 (higher = more likely real vuln)
     verification_status = Column(String, default="UNVERIFIED", nullable=True)  # AI_VERIFIED | HEURISTIC | UNVERIFIED
 
     # Remediation
@@ -270,3 +272,90 @@ class VulnerabilityEvent(Base):
     notes        = Column(Text, nullable=True)
     finding      = relationship("Finding", back_populates="events")
     user         = relationship("User", back_populates="events")
+
+
+# ---------------------------------------------------------------------------
+# False Positive Feedback Loop Models
+# ---------------------------------------------------------------------------
+class FPFeedback(Base):
+    """One record per user-confirmed false positive — the raw training signal."""
+    __tablename__ = "fp_feedback"
+    id             = Column(Integer, primary_key=True, index=True)
+    finding_id     = Column(Integer, ForeignKey("findings.id", ondelete="SET NULL"), nullable=True)
+    user_id        = Column(Integer, ForeignKey("users.id",    ondelete="SET NULL"), nullable=True)
+    rule_id        = Column(String, nullable=False, index=True)
+    file_extension = Column(String, nullable=True)       # ".jsx", ".py", ".js"
+    ast_node_type  = Column(String, nullable=True)       # "Constant", "JsxAttribute", "Call"
+    token_pattern  = Column(Text, nullable=True)         # normalized structural token seq
+    fingerprint    = Column(String, index=True)          # SHA256 of key fields
+    dismiss_reason = Column(Text, nullable=True)
+    code_context   = Column(Text, nullable=True)         # surrounding 5 lines (raw)
+    ast_context    = Column(JSON, nullable=True)         # structured AST context for GNN
+    created_at     = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class FPPattern(Base):
+    """Aggregated false-positive pattern — one row per unique fingerprint."""
+    __tablename__ = "fp_patterns"
+    fingerprint         = Column(String, primary_key=True)
+    rule_id             = Column(String, index=True)
+    file_extension      = Column(String, nullable=True)
+    ast_node_type       = Column(String, nullable=True)
+    token_pattern       = Column(Text, nullable=True)
+    example_code        = Column(Text, nullable=True)    # representative code snippet
+    dismiss_count       = Column(Integer, default=1)
+    repo_count          = Column(Integer, default=1)     # distinct repos where seen
+    confidence_decay    = Column(Float, default=0.0)     # subtracted from rule confidence
+    auto_suppressed     = Column(Boolean, default=False)
+    suppressed_at       = Column(DateTime, nullable=True)
+    whitelist_candidate = Column(Boolean, default=False)
+    whitelist_approved  = Column(Boolean, default=False)
+    whitelist_approved_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    whitelist_approved_at = Column(DateTime, nullable=True)
+    first_seen          = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    last_seen           = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class FPRetrainRun(Base):
+    """Audit log of every GNN retraining run."""
+    __tablename__ = "fp_retrain_runs"
+    id              = Column(Integer, primary_key=True, index=True)
+    triggered_at    = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    training_size   = Column(Integer, nullable=True)    # number of FP labels used
+    f1_before       = Column(Float, nullable=True)
+    f1_after        = Column(Float, nullable=True)
+    model_swapped   = Column(Boolean, default=False)    # True if new model was promoted
+    duration_s      = Column(Float, nullable=True)
+    notes           = Column(Text, nullable=True)
+
+
+# ---------------------------------------------------------------------------
+# Scan Queue — FIFO scheduler with commit-hash dedup + retry
+# ---------------------------------------------------------------------------
+class ScanQueueStatus(str, enum.Enum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    DONE    = "DONE"
+    FAILED  = "FAILED"
+    SKIPPED = "SKIPPED"   # same-commit: no new code
+
+
+class ScanQueueEntry(Base):
+    """One entry per scheduled scan attempt."""
+    __tablename__ = "scan_queue"
+    id               = Column(Integer, primary_key=True, index=True)
+    repo_id          = Column(Integer, ForeignKey("repositories.id", ondelete="CASCADE"), nullable=False, index=True)
+    status           = Column(SAEnum(ScanQueueStatus), default=ScanQueueStatus.PENDING, index=True)
+    priority         = Column(Integer, default=0)           # 0=normal, 1=urgent
+    enqueued_at      = Column(DateTime, default=lambda: datetime.now(timezone.utc), index=True)
+    started_at       = Column(DateTime, nullable=True)
+    finished_at      = Column(DateTime, nullable=True)
+    next_retry_at    = Column(DateTime, nullable=True)      # backoff: don't pick up before this
+    retry_count      = Column(Integer, default=0)
+    max_retries      = Column(Integer, default=3)
+    last_error       = Column(Text, nullable=True)
+    commit_hash      = Column(String, nullable=True)        # HEAD SHA scanned
+    scan_duration_s  = Column(Float, nullable=True)         # wall-clock seconds
+    scan_id          = Column(Integer, ForeignKey("scans.id", ondelete="SET NULL"), nullable=True)
+    triggered_by     = Column(String, default="scheduler")  # "scheduler" | "user"
+    repository       = relationship("Repository", foreign_keys=[repo_id])

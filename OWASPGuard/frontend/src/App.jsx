@@ -12,6 +12,7 @@ import { SettingsPage } from './components/SettingsPage'
 import { ScansPage } from './components/ScansPage'
 import { RepositoriesPage } from './components/RepositoriesPage'
 import { AnalyticsPage } from './components/AnalyticsPage'
+import { LandingPage } from './components/LandingPage'
 import { useAuth } from './components/AuthContext'
 import { useManualRefresh, RefreshIndicator } from './components/DataRefreshContext'
 import { runScan, getApiBase, downloadPdfReport } from './api'
@@ -223,7 +224,8 @@ function App() {
   return (
     <div className="app">
       <Routes>
-        <Route path="/" element={<Navigate to="/dashboard" replace />} />
+        <Route path="/" element={<Navigate to="/home" replace />} />
+        <Route path="/home" element={<LandingPage />} />
         <Route
           path="/*"
           element={

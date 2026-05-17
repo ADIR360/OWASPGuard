@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useAuth } from './AuthContext'
-import { getApiBase, runScan, connectGitHub } from '../api'
+import { getApiBase, runScan, connectGitHub, getScanQueueStatus, getScanQueueHistory, forceEnqueueRepo, cancelQueueEntry, resetStuckQueueEntries } from '../api'
 import { VulnerabilityModal } from './VulnerabilityModal'
 import { useRefreshTick, RefreshIndicator } from './DataRefreshContext'
 
@@ -828,3 +828,389 @@ export function RepositoriesPage() {
     </div>
   )
 }
+
+// ═══════════════════════════════════════════════════════════
+// Scan Queue Panel — live queue visibility + admin controls
+// ═══════════════════════════════════════════════════════════
+export function ScanQueuePanel({ authToken, isAdmin, repos = [] }) {
+  const [qStatus, setQStatus]     = useState(null)
+  const [history, setHistory]     = useState([])
+  const [loading, setLoading]     = useState(true)
+  const [tab, setTab]             = useState('live')
+  const [msg, setMsg]             = useState(null)
+  const [enqueuing, setEnqueuing] = useState(null)   // repo_id being enqueued
+  const [resetting, setResetting] = useState(false)  // reset-stuck in flight
+
+  const flash = (type, text) => { setMsg({ type, text }); setTimeout(() => setMsg(null), 6000) }
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const [s, h] = await Promise.all([
+        getScanQueueStatus(authToken),
+        getScanQueueHistory(authToken, null, 50),
+      ])
+      setQStatus(s)
+      setHistory(h)
+    } catch (e) { flash('err', e.message) }
+    finally { setLoading(false) }
+  }, [authToken])
+
+  useEffect(() => { load() }, [load])
+
+  // Auto-refresh every 10s while panel is mounted
+  useEffect(() => {
+    const id = setInterval(load, 10000)
+    return () => clearInterval(id)
+  }, [load])
+
+  const handleEnqueue = async (repoId) => {
+    setEnqueuing(repoId)
+    try {
+      await forceEnqueueRepo(authToken, repoId)
+      flash('ok', '⚡ Repo queued for immediate scan — it will appear below')
+      setTab('live')
+      load()
+    }
+    catch (e) { flash('err', e.message) }
+    finally { setEnqueuing(null) }
+  }
+
+  const handleCancel = async (entryId) => {
+    try { await cancelQueueEntry(authToken, entryId); flash('ok', 'Queue entry cancelled'); load() }
+    catch (e) { flash('err', e.message) }
+  }
+
+  // Reset any RUNNING entries left over from a crashed/restarted server process.
+  const handleResetStuck = async () => {
+    setResetting(true)
+    try {
+      const res = await resetStuckQueueEntries(authToken)
+      if (res.reset_count === 0) {
+        flash('ok', 'No stuck entries found — queue is healthy ✅')
+      } else {
+        flash('ok', `♻ Reset ${res.reset_count} stuck RUNNING → PENDING. Scans will retry shortly.`)
+      }
+      load()
+    } catch (e) { flash('err', e.message) }
+    finally { setResetting(false) }
+  }
+
+  const counts   = qStatus?.counts   || {}
+  const entries  = qStatus?.entries  || []
+  const upcoming = qStatus?.upcoming || []
+
+  // Split entries by live vs done
+  const liveEntries = entries.filter(e => e.status === 'PENDING' || e.status === 'RUNNING')
+  const recentEntries = entries.filter(e => e.status !== 'PENDING' && e.status !== 'RUNNING')
+
+  const STATUS_COLOR = {
+    PENDING: '#fbbf24', RUNNING: '#60a5fa', DONE: '#34d399',
+    FAILED: '#f87171', SKIPPED: '#94a3b8', UPCOMING: '#818cf8',
+  }
+
+  const fmtDur = (s) => {
+    if (!s) return '—'
+    if (s < 60) return `${s.toFixed(0)}s`
+    return `${(s / 60).toFixed(1)}m`
+  }
+
+  const fmtTs = (iso) => {
+    if (!iso) return '—'
+    const d = new Date(iso)
+    const now = new Date()
+    const diff = Math.floor((now - d) / 1000)
+    if (diff < 60) return `${diff}s ago`
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`
+    return d.toLocaleDateString()
+  }
+
+  const fmtCountdown = (due_in_s) => {
+    if (due_in_s <= 0) return 'NOW'
+    if (due_in_s < 60) return `${due_in_s}s`
+    if (due_in_s < 3600) return `${Math.floor(due_in_s / 60)}m`
+    const h = Math.floor(due_in_s / 3600)
+    const m = Math.floor((due_in_s % 3600) / 60)
+    return m > 0 ? `${h}h ${m}m` : `${h}h`
+  }
+
+  return (
+    <div className="sqp-root">
+      {/* Header */}
+      <div className="sqp-header">
+        <div>
+          <h3 className="sqp-title">⏱ Scan Queue</h3>
+          <p className="sqp-subtitle">
+            FIFO scheduler · 8-hour interval · commit-hash dedup
+            {qStatus?.total_repos != null && ` · ${qStatus.total_repos} repos connected`}
+          </p>
+        </div>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          {isAdmin && (
+            <button
+              className="sqp-btn sqp-btn-cancel"
+              style={{ padding: '6px 12px', fontSize: '0.8rem' }}
+              onClick={handleResetStuck}
+              disabled={resetting}
+              title="Reset any RUNNING entries stuck from a server restart back to PENDING so they get retried"
+            >
+              {resetting ? '…' : '♻ Reset Stuck'}
+            </button>
+          )}
+          <button className="air-refresh-btn" onClick={load} disabled={loading} title="Refresh">
+            {loading ? <span className="air-spin" /> : '↻'}
+          </button>
+        </div>
+      </div>
+
+      {msg && <div className={`air-flash air-flash-${msg.type}`}>{msg.text}</div>}
+
+      {/* Status pills */}
+      <div className="sqp-counts">
+        {Object.entries(STATUS_COLOR).filter(([s]) => s !== 'UPCOMING').map(([s, color]) => (
+          <div key={s} className="sqp-count-pill" style={{ borderColor: color }}>
+            <span className="sqp-count-num" style={{ color }}>{loading ? '…' : (counts[s] ?? 0)}</span>
+            <span className="sqp-count-lbl">{s}</span>
+          </div>
+        ))}
+        <div className="sqp-count-pill" style={{ borderColor: STATUS_COLOR.UPCOMING }}>
+          <span className="sqp-count-num" style={{ color: STATUS_COLOR.UPCOMING }}>
+            {loading ? '…' : upcoming.length}
+          </span>
+          <span className="sqp-count-lbl">UPCOMING</span>
+        </div>
+      </div>
+
+      {/* Tabs */}
+      <div className="sqp-tabs">
+        {[
+          { id: 'live',    label: `🔴 Live Queue (${liveEntries.length + upcoming.length})` },
+          { id: 'history', label: `📜 History (${history.length})` },
+          { id: 'repos',   label: `📦 Repos (${repos.length || qStatus?.total_repos || 0})` },
+        ].map(t => (
+          <button key={t.id} className={`sqp-tab${tab === t.id ? ' active' : ''}`} onClick={() => setTab(t.id)}>
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {/* ── Live Queue tab: active entries + upcoming schedule ── */}
+      {tab === 'live' && (
+        <div className="sqp-table-wrap">
+          {loading ? (
+            <div className="sqp-empty"><span className="air-spin" style={{display:'inline-block',width:22,height:22}} /> Loading queue…</div>
+          ) : (liveEntries.length === 0 && upcoming.length === 0) ? (
+            <div className="sqp-empty-state">
+              <span style={{fontSize:'2.5rem'}}>✅</span>
+              <p><strong>Queue is empty</strong> — no active or pending scans.</p>
+              <p style={{fontSize:'0.82rem',color:'var(--text-muted)'}}>
+                Go to the <button className="sqp-link-btn" onClick={() => setTab('repos')}>📦 Repos tab</button> and click <strong>⚡ Scan Now</strong> to trigger an immediate scan.
+              </p>
+            </div>
+          ) : (
+            <table className="sqp-table">
+              <thead><tr>
+                <th>Repository</th><th>Status</th><th>Enqueued / Due</th>
+                <th>Started</th><th>Commit</th><th>By</th>
+                {isAdmin && <th>Action</th>}
+              </tr></thead>
+              <tbody>
+                {/* Active PENDING/RUNNING entries first */}
+                {liveEntries.map(e => {
+                  const inBackoff = e.next_retry_at && new Date(e.next_retry_at) > new Date()
+                  const backoffSec = inBackoff ? Math.ceil((new Date(e.next_retry_at) - Date.now()) / 1000) : 0
+                  return (
+                    <tr key={`entry-${e.id}`} className="sqp-row-active">
+                      <td><span className="sqp-repo-name">{e.repo_name}</span></td>
+                      <td>
+                        <span className="sqp-status-badge sqp-status-pulse"
+                          style={{ background: STATUS_COLOR[e.status] + '22', color: STATUS_COLOR[e.status] }}>
+                          {e.status === 'RUNNING' ? '⟳ ' : ''}{e.status}
+                          {inBackoff && <span style={{fontSize:'0.7rem',marginLeft:4,opacity:0.75}}>(retry in {fmtCountdown(backoffSec)})</span>}
+                          {e.retry_count > 0 && <span style={{fontSize:'0.7rem',marginLeft:4,opacity:0.7}}>attempt {e.retry_count+1}</span>}
+                        </span>
+                      </td>
+                      <td className="sqp-ts">{fmtTs(e.enqueued_at)}</td>
+                      <td className="sqp-ts">{fmtTs(e.started_at)}</td>
+                      <td><code className="sqp-sha">{e.commit_hash ? e.commit_hash.slice(0, 8) : '—'}</code></td>
+                      <td className="sqp-by">{e.triggered_by || '—'}</td>
+                      {isAdmin && (
+                        <td>
+                          {e.status === 'PENDING' && (
+                            <button className="sqp-btn sqp-btn-cancel" onClick={() => handleCancel(e.id)}>✕ Cancel</button>
+                          )}
+                        </td>
+                      )}
+                    </tr>
+                  )
+                })}
+
+                {/* Upcoming scheduled repos */}
+                {upcoming.map(r => (
+                  <tr key={`upcoming-${r.repo_id}`} className="sqp-row-upcoming">
+                    <td><span className="sqp-repo-name">{r.repo_name}</span></td>
+                    <td>
+                      <span className="sqp-status-badge"
+                        style={{ background: STATUS_COLOR.UPCOMING + '22', color: STATUS_COLOR.UPCOMING }}>
+                        {r.overdue ? '⚠ OVERDUE' : '⏳ SCHEDULED'}
+                      </span>
+                    </td>
+                    <td>
+                      {r.overdue
+                        ? <span style={{color:'#fbbf24',fontWeight:600}}>Due now</span>
+                        : <span className="sqp-countdown">in {fmtCountdown(r.due_in_s)}</span>
+                      }
+                    </td>
+                    <td className="sqp-ts">—</td>
+                    <td>—</td>
+                    <td className="sqp-by">
+                      {r.last_scan ? fmtTs(r.last_scan) + ' last' : 'never scanned'}
+                    </td>
+                    {isAdmin && (
+                      <td>
+                        {r.has_github ? (
+                          <button
+                            className="sqp-btn sqp-btn-enqueue"
+                            onClick={() => handleEnqueue(r.repo_id)}
+                            disabled={enqueuing === r.repo_id}
+                          >
+                            {enqueuing === r.repo_id ? '…' : '⚡ Now'}
+                          </button>
+                        ) : (
+                          <span className="sqp-no-github" title="Only GitHub repos can be auto-scanned">No GitHub URL</span>
+                        )}
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+
+          {/* Recent completed entries (collapsed at bottom of live tab) */}
+          {recentEntries.length > 0 && (
+            <details className="sqp-recent-details">
+              <summary className="sqp-recent-summary">📋 {recentEntries.length} recent completed entries</summary>
+              <table className="sqp-table">
+                <thead><tr>
+                  <th>Repo</th><th>Status</th><th>Finished</th><th>Duration</th><th>Commit</th>
+                </tr></thead>
+                <tbody>
+                  {recentEntries.slice(0, 10).map(e => (
+                    <tr key={`recent-${e.id}`}>
+                      <td><span className="sqp-repo-name">{e.repo_name}</span></td>
+                      <td>
+                        <span className="sqp-status-badge" style={{ background: STATUS_COLOR[e.status] + '22', color: STATUS_COLOR[e.status] }}>
+                          {e.status}
+                        </span>
+                      </td>
+                      <td className="sqp-ts">{fmtTs(e.finished_at)}</td>
+                      <td className="sqp-dur">{fmtDur(e.scan_duration_s)}</td>
+                      <td><code className="sqp-sha">{e.commit_hash ? e.commit_hash.slice(0, 8) : '—'}</code></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </details>
+          )}
+        </div>
+      )}
+
+      {/* ── History tab ── */}
+      {tab === 'history' && (
+        <div className="sqp-table-wrap">
+          {loading ? (
+            <div className="sqp-empty"><span className="air-spin" style={{display:'inline-block',width:22,height:22}} /> Loading history…</div>
+          ) : history.length === 0 ? (
+            <div className="sqp-empty-state">
+              <span style={{fontSize:'2.5rem'}}>📜</span>
+              <p><strong>No completed scans yet.</strong></p>
+              <p style={{fontSize:'0.82rem',color:'var(--text-muted)'}}>
+                Scan history appears here after the first scan completes.
+                Go to the <button className="sqp-link-btn" onClick={() => setTab('repos')}>📦 Repos tab</button> to trigger one.
+              </p>
+            </div>
+          ) : (
+            <table className="sqp-table">
+              <thead><tr>
+                <th>Repo</th><th>Status</th><th>Finished</th>
+                <th>Duration</th><th>Commit</th><th>Retries</th><th>Triggered By</th>
+              </tr></thead>
+              <tbody>
+                {history.map(e => (
+                  <tr key={e.id}>
+                    <td><span className="sqp-repo-name">{e.repo_name}</span></td>
+                    <td>
+                      <span className="sqp-status-badge" style={{ background: STATUS_COLOR[e.status] + '22', color: STATUS_COLOR[e.status] }}>
+                        {e.status}
+                      </span>
+                    </td>
+                    <td className="sqp-ts">{fmtTs(e.finished_at)}</td>
+                    <td className="sqp-dur">{fmtDur(e.scan_duration_s)}</td>
+                    <td><code className="sqp-sha">{e.commit_hash ? e.commit_hash.slice(0, 8) : '—'}</code></td>
+                    <td>{e.retry_count ?? 0}/{e.max_retries ?? 3}</td>
+                    <td className="sqp-by">{e.triggered_by || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+
+      {/* ── Repos tab — force-enqueue any repo ── */}
+      {tab === 'repos' && (
+        <div className="sqp-table-wrap">
+          {repos.length === 0 && !qStatus?.total_repos ? (
+            <div className="sqp-empty-state">
+              <span style={{fontSize:'2.5rem'}}>📦</span>
+              <p><strong>No repositories connected.</strong></p>
+              <p style={{fontSize:'0.82rem',color:'var(--text-muted)'}}>Connect your GitHub account from the Integrations tab to start scanning.</p>
+            </div>
+          ) : (
+            <table className="sqp-table">
+              <thead><tr>
+                <th>Repository</th><th>Last Scan</th><th>Next Scan In</th>
+                {isAdmin && <th>Action</th>}
+              </tr></thead>
+              <tbody>
+                {(repos.length > 0 ? repos : upcoming.map(u => ({
+                  id: u.repo_id, name: u.repo_name, last_scan: u.last_scan
+                }))).map(r => {
+                  const up = upcoming.find(u => u.repo_id === r.id)
+                  return (
+                    <tr key={r.id}>
+                      <td><span className="sqp-repo-name">{r.name}</span></td>
+                      <td className="sqp-ts">{r.last_scan ? fmtTs(r.last_scan) : <span style={{color:'#f87171'}}>Never scanned</span>}</td>
+                      <td>
+                        {up ? (
+                          up.overdue
+                            ? <span style={{color:'#fbbf24',fontWeight:600}}>⚠ Overdue</span>
+                            : <span className="sqp-countdown">{fmtCountdown(up.due_in_s)}</span>
+                        ) : <span style={{color:'#34d399'}}>Queued ✓</span>}
+                      </td>
+                      {isAdmin && (
+                        <td>
+                          <button
+                            className="sqp-btn sqp-btn-enqueue"
+                            onClick={() => handleEnqueue(r.id)}
+                            disabled={enqueuing === r.id}
+                          >
+                            {enqueuing === r.id ? '…' : '⚡ Scan Now'}
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+

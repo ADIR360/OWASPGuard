@@ -350,13 +350,6 @@ export function LandingPage() {
   const navigate = useNavigate()
   const [loaded, setLoaded] = useState(false)
 
-  // If user is already logged in, go straight to the dashboard
-  useEffect(() => {
-    if (user) {
-      navigate('/dashboard', { replace: true })
-    }
-  }, [user, navigate])
-
   useEffect(() => {
     const timer = setTimeout(() => setLoaded(true), 100)
     return () => clearTimeout(timer)

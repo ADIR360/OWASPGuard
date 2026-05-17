@@ -108,8 +108,16 @@ def build_frontend() -> bool:
 def start_server(port: int) -> None:
     """Start the API server (serves frontend + API)."""
     log(f"Starting OWASPGuard on http://localhost:{port}")
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
+
+    # Inject both the inner source root (contains core/, api/, scanners/, …)
+    # AND the outer package root (contains OWASPGuard/ as a package) so all
+    # import styles work regardless of CWD.
+    _inner = str(OWASP)   # …/OWASPGuard/OWASPGuard
+    _outer = str(ROOT)    # …/OWASPGuard
+    for _p in [_inner, _outer]:
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
+
     try:
         import uvicorn
         uvicorn.run(

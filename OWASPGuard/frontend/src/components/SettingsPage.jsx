@@ -1,12 +1,14 @@
 import { useState, useEffect } from 'react'
 import { useAuth } from './AuthContext'
-import { connectGitHub, disconnectGitHub, getGitHubStatus } from '../api'
+import { connectGitHub, disconnectGitHub, getGitHubStatus, getApiBase } from '../api'
 import { AIReviewTab } from './AIReviewTab'
+import { ScanQueuePanel } from './RepositoriesPage'
 
 const TABS = [
   { key: 'profile',      label: 'Profile',       icon: '👤' },
   { key: 'integrations', label: 'Integrations',  icon: '🔗' },
   { key: 'aireview',    label: 'AI Review',     icon: '🤖' },
+  { key: 'scanqueue',   label: 'Scan Queue',    icon: '⏱' },
   { key: 'apikeys',      label: 'API Keys',       icon: '🔑' },
   { key: 'notifications',label: 'Notifications',  icon: '🔔' },
 ]
@@ -14,6 +16,16 @@ const TABS = [
 export function SettingsPage() {
   const { user, token, logout } = useAuth()
   const [activeTab, setActiveTab] = useState('integrations')
+  const [repos, setRepos] = useState([])
+
+  // Pre-fetch repos so ScanQueuePanel's Repositories tab is populated
+  useEffect(() => {
+    if (!token) return
+    fetch(`${getApiBase()}/repos`, { headers: { Authorization: `Bearer ${token}` } })
+      .then(r => r.ok ? r.json() : [])
+      .then(d => setRepos(Array.isArray(d) ? d : []))
+      .catch(() => {})
+  }, [token])
 
   return (
     <div className="settings-page">
@@ -40,6 +52,13 @@ export function SettingsPage() {
           {activeTab === 'profile'       && <ProfileTab user={user} onLogout={logout} />}
           {activeTab === 'integrations'  && <IntegrationsTab authToken={token} />}
           {activeTab === 'aireview'      && <AIReviewTab authToken={token} userRole={user?.role} />}
+          {activeTab === 'scanqueue'     && (
+            <ScanQueuePanel
+              authToken={token}
+              isAdmin={user?.role === 'ADMIN'}
+              repos={repos}
+            />
+          )}
           {activeTab === 'apikeys'       && <PlaceholderTab title="API Keys" icon="🔑" text="Generate API keys for CI/CD pipelines and programmatic access." />}
           {activeTab === 'notifications' && <PlaceholderTab title="Notifications" icon="🔔" text="Configure email and in-app notification preferences." />}
         </div>

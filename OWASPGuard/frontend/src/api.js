@@ -300,7 +300,29 @@ async function triggerAutoTriage(authToken) {
   return data
 }
 
-export { runScan, getApiBase, downloadPdfReport, connectGitHub, previewGitHubRepos, runExploitAnalysis, getExploitAnalysis, streamDeepAnalysis, disconnectGitHub, getGitHubStatus, getAIReviewStats, startAIReview, getAIReviewStatus, triggerAutoTriage }
+export { runScan, getApiBase, downloadPdfReport, connectGitHub, previewGitHubRepos, runExploitAnalysis, getExploitAnalysis, streamDeepAnalysis, disconnectGitHub, getGitHubStatus, getAIReviewStats, startAIReview, getAIReviewStatus, triggerAutoTriage, getFPMetrics, getFPPatterns, promoteFPToWhitelist, rejectFPWhitelist, unsuppressFPPattern, getFPRetrainHistory, getScanQueueStatus, getScanQueueHistory, forceEnqueueRepo, cancelQueueEntry, resetStuckQueueEntries, getGNNGraph, getGNNTrainingProgress, triggerGNNTraining }
+
+async function getGNNTrainingProgress(authToken) {
+  const base = getApiBase()
+  const res = await fetch(`${base}/gnn/training-progress`, {
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `GNN progress fetch failed (${res.status})`)
+  return data
+}
+
+async function triggerGNNTraining(authToken) {
+  const base = getApiBase()
+  const res = await fetch(`${base}/gnn/trigger-training`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `GNN trigger failed (${res.status})`)
+  return data
+}
+
 
 /**
  * Check GitHub integration status.
@@ -328,3 +350,136 @@ async function disconnectGitHub(authToken) {
   if (!res.ok) throw new Error(data.detail || `Disconnect failed (${res.status})`)
   return data
 }
+
+// ── FP Feedback Loop API ──────────────────────────────────────────────────
+
+async function getFPMetrics(authToken) {
+  const base = getApiBase()
+  const res = await fetch(`${base}/fp-feedback/metrics`, {
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `FP metrics fetch failed (${res.status})`)
+  return data
+}
+
+async function getFPPatterns(authToken, { onlyCandidates = false, limit = 50 } = {}) {
+  const base = getApiBase()
+  const params = new URLSearchParams({ limit, only_candidates: onlyCandidates })
+  const res = await fetch(`${base}/fp-feedback/patterns?${params}`, {
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => [])
+  if (!res.ok) throw new Error(data.detail || `FP patterns fetch failed (${res.status})`)
+  return data
+}
+
+async function promoteFPToWhitelist(authToken, fingerprint) {
+  const base = getApiBase()
+  const res = await fetch(`${base}/fp-feedback/patterns/${fingerprint}/promote`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `Promote failed (${res.status})`)
+  return data
+}
+
+async function rejectFPWhitelist(authToken, fingerprint) {
+  const base = getApiBase()
+  const res = await fetch(`${base}/fp-feedback/patterns/${fingerprint}/reject`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `Reject failed (${res.status})`)
+  return data
+}
+
+async function unsuppressFPPattern(authToken, fingerprint) {
+  const base = getApiBase()
+  const res = await fetch(`${base}/fp-feedback/patterns/${fingerprint}/unsuppress`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `Unsuppress failed (${res.status})`)
+  return data
+}
+
+async function getFPRetrainHistory(authToken) {
+  const base = getApiBase()
+  const res = await fetch(`${base}/fp-feedback/retrain-history`, {
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => [])
+  if (!res.ok) throw new Error(data.detail || `Retrain history fetch failed (${res.status})`)
+  return data
+}
+
+// ── Scan Queue API ────────────────────────────────────────────────────────
+async function getScanQueueStatus(authToken) {
+  const base = getApiBase()
+  const res = await fetch(`${base}/scan-queue/status?_t=${Date.now()}`, {
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `Queue status fetch failed (${res.status})`)
+  return data
+}
+
+async function getScanQueueHistory(authToken, repoId = null, limit = 50) {
+  const base = getApiBase()
+  const params = new URLSearchParams({ limit })
+  if (repoId) params.set('repo_id', repoId)
+  const res = await fetch(`${base}/scan-queue/history?${params}&_t=${Date.now()}`, {
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => [])
+  if (!res.ok) throw new Error(data.detail || `Queue history fetch failed (${res.status})`)
+  return data
+}
+
+async function forceEnqueueRepo(authToken, repoId) {
+  const base = getApiBase()
+  const res = await fetch(`${base}/scan-queue/repos/${repoId}/enqueue`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `Enqueue failed (${res.status})`)
+  return data
+}
+
+async function cancelQueueEntry(authToken, entryId) {
+  const base = getApiBase()
+  const res = await fetch(`${base}/scan-queue/entries/${entryId}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `Cancel failed (${res.status})`)
+  return data
+}
+
+async function resetStuckQueueEntries(authToken) {
+  const base = getApiBase()
+  const res = await fetch(`${base}/scan-queue/reset-stuck`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `Reset failed (${res.status})`)
+  return data
+}
+
+async function getGNNGraph(authToken, vulnId) {
+  const base = getApiBase()
+  const res = await fetch(`${base}/vulnerabilities/${vulnId}/gnn-graph`, {
+    headers: { Authorization: `Bearer ${authToken}` },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `GNN graph failed (${res.status})`)
+  return data
+}
+

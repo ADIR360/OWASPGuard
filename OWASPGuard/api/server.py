@@ -16,7 +16,7 @@ import shutil
 import tempfile
 import threading
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional
 from contextlib import asynccontextmanager
 
@@ -30,19 +30,43 @@ from sqlalchemy.orm import Session
 
 log = logging.getLogger(__name__)
 
-# Ensure project root (OWASPGuard) is importable
-_project_dir = Path(__file__).resolve().parent
-project_root = _project_dir.parent
-if str(project_root) not in sys.path:
-    sys.path.insert(0, str(project_root))
+# ── Path bootstrap ───────────────────────────────────────────────────────────
+# server.py lives at  <inner>/api/server.py
+# <inner> = OWASPGuard/OWASPGuard/   (contains core/, api/, scanners/, …)
+# <outer> = OWASPGuard/              (contains OWASPGuard/ as a package)
+_api_dir    = Path(__file__).resolve().parent          # …/OWASPGuard/api
+_inner_dir  = _api_dir.parent                          # …/OWASPGuard  ← SOURCE ROOT
+_outer_dir  = _inner_dir.parent                        # …             ← PACKAGE ROOT
+for _p in [str(_inner_dir), str(_outer_dir)]:
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from core.scan_service import run_scan as run_scan_service  # noqa: E402
+try:
+    from core.fp_feedback_engine import (  # noqa: E402
+        record_fp_feedback, check_fp_pattern, get_fp_metrics,
+        compute_fingerprint, trigger_retrain_if_needed,
+        start_gnn_continuous_trainer,
+    )
+    _FP_ENGINE_AVAILABLE = True
+except Exception as _e:
+    import traceback as _tb
+    log.error("[API] FP engine import failed — metrics will show zeros: %s", _e)
+    log.debug("[API] FP engine traceback: %s", _tb.format_exc())
+    _FP_ENGINE_AVAILABLE = False
+    def record_fp_feedback(*a, **kw): pass
+    def check_fp_pattern(*a, **kw): return False, 0.0
+    def get_fp_metrics(*a, **kw): return {}
+    def compute_fingerprint(*a, **kw): return ""
+    def trigger_retrain_if_needed(*a, **kw): pass
+    def start_gnn_continuous_trainer(): pass
 from reporting.pdf_report import PDFReportGenerator  # noqa: E402
 
 from OWASPGuard.api.db import (  # noqa: E402
     init_db, get_db, User, UserRole,
     Repository, Scan, Finding, VulnerabilityEvent,
     VulnStatus, EventType, IgnoreCategory, scan_findings, user_repo_access,
+    FPFeedback, FPPattern, FPRetrainRun,
 )
 from OWASPGuard.api.auth import (  # noqa: E402
     SignupRequest, LoginRequest, TokenResponse,
@@ -279,198 +303,550 @@ def _retroactive_classify():
 
 
 # ---------------------------------------------------------------------------
-# Auto-scan background service
+# FIFO Scan Queue Worker  (Feature 1 — replaces _auto_scan_worker)
 # ---------------------------------------------------------------------------
-_auto_scan_stop = threading.Event()
-_AUTO_SCAN_INTERVAL = 28800  # 8 hours between full cycles
+# Design:
+#   _enqueue_thread  — wakes every ENQUEUE_POLL_S seconds, finds repos whose
+#                       last_scan is None or older than repo.scan_interval,
+#                       and inserts a PENDING ScanQueueEntry (if not already
+#                       PENDING/RUNNING for that repo).
+#   _process_thread  — pops the oldest PENDING entry (priority DESC,
+#                       enqueued_at ASC), marks it RUNNING, clones, checks
+#                       HEAD commit — skips if unchanged, otherwise scans
+#                       and persists. On failure: re-enqueues up to max_retries.
+#
+# This guarantees exactly-8-hour intervals per repo while running scans
+# concurrently with the enqueuer.
+# ---------------------------------------------------------------------------
 
-def _auto_scan_worker():
-    """Background thread: scans all repos, all branches, one by one."""
-    import time
-    time.sleep(10)  # Wait for server to fully start
-    log.info("[AutoScan] Background scanner started")
+_queue_stop = threading.Event()
+_ENQUEUE_POLL_S = 300          # check for due repos every 5 minutes
 
-    while not _auto_scan_stop.is_set():
+try:
+    from api.db import ScanQueueEntry, ScanQueueStatus
+except ImportError:
+    from db import ScanQueueEntry, ScanQueueStatus
+
+
+def _get_head_commit(repo_path: str) -> str | None:
+    """Return HEAD commit SHA for a cloned git repo, or None on error."""
+    try:
+        gr = git.Repo(repo_path)
+        return gr.head.commit.hexsha
+    except Exception:
+        return None
+
+
+def _enqueue_due_repos():
+    """
+    Insert PENDING queue entries for every repo that is due for a scan.
+    Due = last_scan is None OR (now - last_scan) >= repo.scan_interval seconds.
+    Skips repos that already have a PENDING or RUNNING entry.
+    """
+    import time as _t
+    _t.sleep(15)   # let the server fully boot
+    log.info("[ScanQueue] Enqueuer started")
+
+    while not _queue_stop.is_set():
         try:
-            # Use a short-lived session ONLY to read the repo list, then close it.
-            # A long-lived session across the full scan cycle causes stale
-            # identity-map caching and resource leaks — each cycle must see
-            # the latest committed DB state.
             db = next(get_db())
             try:
-                repos = (
-                    db.query(Repository)
-                    .order_by(
-                        Repository.last_scan.asc().nullsfirst()  # never-scanned first
+                now = datetime.now(timezone.utc)
+                repos = db.query(Repository).all()
+
+                # Repos already in queue (PENDING or RUNNING) — don't re-enqueue
+                active_repo_ids = {
+                    row.repo_id
+                    for row in db.query(ScanQueueEntry.repo_id).filter(
+                        ScanQueueEntry.status.in_([
+                            ScanQueueStatus.PENDING,
+                            ScanQueueStatus.RUNNING,
+                        ])
+                    ).all()
+                }
+
+                # Repos whose last 3 queue entries ALL failed within the past 24h
+                # are considered "permanently broken" and skipped to prevent
+                # the queue from refilling with hopeless retries.
+                _24H_AGO = now - timedelta(hours=24)
+                from sqlalchemy import func as _func
+                perm_failed_repo_ids: set = set()
+                try:
+                    recent_fail_counts = (
+                        db.query(
+                            ScanQueueEntry.repo_id,
+                            _func.count(ScanQueueEntry.id).label("cnt"),
+                        )
+                        .filter(
+                            ScanQueueEntry.status == ScanQueueStatus.FAILED,
+                            ScanQueueEntry.finished_at >= _24H_AGO,
+                        )
+                        .group_by(ScanQueueEntry.repo_id)
+                        .having(_func.count(ScanQueueEntry.id) >= 3)
+                        .all()
                     )
-                    .all()
-                )
-                repos = list(repos)  # detach from session before closing
+                    perm_failed_repo_ids = {row.repo_id for row in recent_fail_counts}
+                except Exception:
+                    pass
+
+                enqueued = 0
+                for repo in repos:
+                    if repo.id in active_repo_ids:
+                        continue
+                    if repo.id in perm_failed_repo_ids:
+                        # Skip repos that keep failing — they're likely deleted/private/invalid.
+                        # They'll be retried after 24 hours naturally when the window slides.
+                        continue
+                    if not repo.url or "github.com" not in (repo.url or ""):
+                        continue
+
+                    interval = repo.scan_interval or 28800
+                    if repo.last_scan is None:
+                        due = True
+                    else:
+                        last = repo.last_scan
+                        if last.tzinfo is None:
+                            last = last.replace(tzinfo=timezone.utc)
+                        elapsed = (now - last).total_seconds()
+                        due = elapsed >= interval
+
+                    if due:
+                        entry = ScanQueueEntry(
+                            repo_id      = repo.id,
+                            status       = ScanQueueStatus.PENDING,
+                            priority     = 0,
+                            enqueued_at  = now,
+                            triggered_by = "scheduler",
+                        )
+                        db.add(entry)
+                        enqueued += 1
+
+                if enqueued:
+                    db.commit()
+                    log.info("[ScanQueue] Enqueued %d repo(s) for scanning", enqueued)
             finally:
                 db.close()
+        except Exception as exc:
+            log.exception("[ScanQueue] Enqueuer error: %s", exc)
 
-            if not repos:
-                log.info("[AutoScan] No repos to scan, sleeping...")
-                _auto_scan_stop.wait(_AUTO_SCAN_INTERVAL)
+        _queue_stop.wait(_ENQUEUE_POLL_S)
+
+    log.info("[ScanQueue] Enqueuer stopped")
+
+
+def _process_queue():
+    """
+    Pops PENDING entries one at a time (priority DESC, enqueued_at ASC),
+    clones, compares HEAD commit, scans, persists. Retries on failure.
+    """
+    import time as _t
+    _t.sleep(20)   # slightly after the enqueuer
+    log.info("[ScanQueue] Processor started")
+
+    while not _queue_stop.is_set():
+        entry = None
+        db = None
+        try:
+            db = next(get_db())
+
+            # Pop the head of the FIFO queue.
+            # NOTE: with_for_update(skip_locked=True) is NOT supported by SQLite —
+            # omitted here since the processor is a single thread.
+            now_utc = datetime.now(timezone.utc)
+            entry = (
+                db.query(ScanQueueEntry)
+                .filter(ScanQueueEntry.status == ScanQueueStatus.PENDING)
+                .filter(
+                    # Honour retry backoff: skip entries whose next_retry_at is in the future.
+                    # Guard with hasattr in case the column hasn't been migrated yet.
+                    *(
+                        [
+                            (ScanQueueEntry.next_retry_at == None) |
+                            (ScanQueueEntry.next_retry_at <= now_utc)
+                        ]
+                        if hasattr(ScanQueueEntry, 'next_retry_at')
+                        else []
+                    )
+                )
+                .order_by(
+                    ScanQueueEntry.priority.desc(),   # urgent first
+                    ScanQueueEntry.enqueued_at.asc(), # then FIFO
+                )
+                .first()
+            )
+
+            if entry is None:
+                db.close()
+                _queue_stop.wait(15)   # nothing to do, check again in 15s
                 continue
 
-            log.info("[AutoScan] Starting cycle: %d repos", len(repos))
+            # Mark RUNNING
+            now = datetime.now(timezone.utc)
+            entry.status     = ScanQueueStatus.RUNNING
+            entry.started_at = now
+            db.commit()
 
-            for repo in repos:
-                if _auto_scan_stop.is_set():
-                    break
+            repo_id = entry.repo_id
+            entry_id = entry.id
+            db.close()
+            db = None
 
-                repo_url = repo.url or repo.name
-                if not repo_url or "github.com" not in repo_url:
+            # Re-fetch repo with fresh session (avoid stale cache)
+            db2 = next(get_db())
+            try:
+                repo = db2.query(Repository).filter(Repository.id == repo_id).first()
+                if not repo:
+                    _mark_entry(entry_id, ScanQueueStatus.FAILED, "Repo deleted", db2)
                     continue
 
-                clone_url = _normalize_github_url(repo_url)
+                clone_url = _normalize_github_url(repo.url or repo.name)
 
-                # Validate the normalized URL looks like a real owner/repo path.
-                # A malformed URL (e.g. https://github.com/https:/.git) has a
-                # colon in the owner segment — skip it.
+                # Validate URL
                 try:
-                    _path_part = clone_url.replace("https://github.com/", "").rstrip(".git").strip("/")
-                    _owner, _repo_name = _path_part.split("/", 1)
-                    if ":" in _owner or not _owner or not _repo_name:
-                        log.warning("[AutoScan] Skipping malformed clone URL for repo '%s': %s", repo.name, clone_url)
-                        continue
-                except (ValueError, AttributeError):
-                    log.warning("[AutoScan] Skipping unparseable clone URL for repo '%s': %s", repo.name, clone_url)
+                    path_part = clone_url.replace("https://github.com/", "").rstrip(".git").strip("/")
+                    owner, repo_name_part = path_part.split("/", 1)
+                    if ":" in owner or not owner or not repo_name_part:
+                        raise ValueError("malformed")
+                except Exception:
+                    _mark_entry(entry_id, ScanQueueStatus.FAILED, f"Malformed URL: {clone_url}", db2)
                     continue
 
-                log.info("[AutoScan] Scanning repo: %s → %s", repo.name, clone_url)
+                log.info("[ScanQueue] Processing entry #%d — repo=%s", entry_id, repo.name)
 
-                # Clone and scan all branches
-                temp_dir = tempfile.mkdtemp(prefix="owaspguard_autoscan_")
+                # ── Token resolution ─────────────────────────────────────────
+                # 1. Use the per-repo token stored at registration time.
+                # 2. Fall back to ANY token stored on another repo (same org
+                #    tokens are reusable within an org for private repos).
+                # 3. Fall back to GITHUB_TOKEN env-var as last resort.
+                repo_token = repo.github_token or None
+                if not repo_token:
+                    try:
+                        fallback = (
+                            db2.query(Repository.github_token)
+                            .filter(
+                                Repository.github_token.isnot(None),
+                                Repository.github_token != "",
+                            )
+                            .first()
+                        )
+                        if fallback:
+                            repo_token = fallback[0]
+                    except Exception:
+                        pass
+                if not repo_token:
+                    import os as _os
+                    repo_token = _os.environ.get("GITHUB_TOKEN") or None
+
+                auth_url = _inject_token_into_url(clone_url, repo_token) if repo_token else clone_url
+
+                temp_dir = tempfile.mkdtemp(prefix="owaspguard_q_")
+                scan_start = _t.time()
                 try:
                     if not GIT_AVAILABLE:
-                        log.warning("[AutoScan] GitPython not available, skipping")
+                        _mark_entry(entry_id, ScanQueueStatus.FAILED, "GitPython not available", db2)
                         continue
 
-                    # Use per-repo GitHub token if available
-                    repo_token = repo.github_token or None
-                    auth_url = _inject_token_into_url(clone_url, repo_token) if repo_token else clone_url
                     try:
-                        git_repo = git.Repo.clone_from(
-                            url=auth_url, to_path=temp_dir,
-                            no_single_branch=True,
+                        # Use subprocess with a hard 120-second timeout so a
+                        # stalled clone can never block the processor thread.
+                        # temp_dir is created by mkdtemp (exists but empty),
+                        # git clone requires the target to not exist OR be empty.
+                        import subprocess as _sp
+                        clone_cmd = [
+                            "git", "clone", "-v", "--depth=1",
+                            "--", auth_url, temp_dir,
+                        ]
+                        _result = _sp.run(
+                            clone_cmd,
+                            capture_output=True,
+                            timeout=120,
                         )
+                        if _result.returncode != 0:
+                            stderr_txt = _result.stderr.decode("utf-8", errors="replace").strip()
+                            # Log the full stderr for diagnosis
+                            log.warning(
+                                "[ScanQueue] git stderr for %s:\n%s",
+                                repo.name, stderr_txt[:500],
+                            )
+                            raise RuntimeError(
+                                f"git clone exit {_result.returncode}: {stderr_txt[:300]}"
+                            )
+                        git_repo = git.Repo(temp_dir)
                     except Exception as clone_exc:
-                        log.warning("[AutoScan] Clone failed for %s: %s", repo.name, clone_exc)
+                        err = str(clone_exc)[:400]
+                        err_lower = err.lower()
+                        log.warning("[ScanQueue] Clone failed for %s: %s", repo.name, err[:200])
+
+                        # Permanently fail ONLY repos that definitively don't exist
+                        # or are genuinely inaccessible forever.
+                        # Auth failures (403, token expired) are RETRYABLE — the
+                        # token might be refreshed or the admin may fix permissions.
+                        # Be conservative: only "Repository not found" from GitHub
+                        # (meaning the repo was deleted/renamed) warrants no retry.
+                        _PERM_FAIL_SIGNALS = [
+                            "remote: repository not found",       # GitHub: repo deleted/renamed
+                            "remote: the project you were looking for",  # GitLab equivalent
+                            "repository not found",               # explicit not-found
+                        ]
+                        is_permanent = any(sig in err_lower for sig in _PERM_FAIL_SIGNALS)
+                        if is_permanent:
+                            log.warning(
+                                "[ScanQueue] Permanent failure for %s — repo not found, marking FAILED: %s",
+                                repo.name, err[:120],
+                            )
+                            _mark_entry(entry_id, ScanQueueStatus.FAILED, err, db2)
+                        else:
+                            _retry_or_fail(entry_id, err, db2)
                         continue
 
-                    # Get all remote branches
+                    # Commit-hash dedup: skip if HEAD hasn't changed
+                    head_sha = _get_head_commit(temp_dir)
+                    last_commit = repo.last_scanned_commit
+                    if head_sha and head_sha == last_commit:
+                        log.info(
+                            "[ScanQueue] %s — no new commits (%s…), skipping scan",
+                            repo.name, head_sha[:12]
+                        )
+                        _mark_entry(
+                            entry_id, ScanQueueStatus.SKIPPED,
+                            f"No new commits since {head_sha[:12]}",
+                            db2,
+                            commit_hash=head_sha,
+                            duration_s=_t.time() - scan_start,
+                        )
+                        # Still update last_scan so interval resets
+                        repo.last_scan = datetime.now(timezone.utc)
+                        db2.commit()
+                        continue
+
+                    # Get all remote branches for full coverage
                     try:
                         remote_refs = git_repo.remote().refs
-                        branches = [
-                            ref.remote_head for ref in remote_refs
-                            if ref.remote_head != "HEAD"
-                        ]
+                        branches = [r.remote_head for r in remote_refs if r.remote_head != "HEAD"]
                     except Exception:
-                        branches = ["HEAD"]
+                        branches = []
                     if not branches:
                         branches = ["HEAD"]
 
-                    log.info("[AutoScan] %s has %d branches: %s", repo.name, len(branches), branches)
+                    log.info("[ScanQueue] %s — %d branches, HEAD=%s…",
+                             repo.name, len(branches), (head_sha or "?")[:12])
 
-                    all_findings = []
-                    all_stats = {}
-                    branches_scanned = []
+                    all_findings, all_stats, branches_scanned = [], {}, []
 
                     for branch_name in branches:
-                        if _auto_scan_stop.is_set():
+                        if _queue_stop.is_set():
                             break
-
-                        log.info("[AutoScan] Scanning %s @ %s", repo.name, branch_name)
                         if branch_name not in ("HEAD", "default"):
                             try:
                                 git_repo.git.checkout(f"origin/{branch_name}", force=True)
                             except Exception as co_exc:
-                                log.warning("[AutoScan] Cannot checkout %s: %s", branch_name, co_exc)
+                                log.warning("[ScanQueue] checkout %s: %s", branch_name, co_exc)
                                 continue
 
                         try:
                             results = run_scan_service(
                                 project_path=temp_dir,
                                 languages=["python", "javascript"],
-                                max_workers=2,
+                                max_workers=2,           # conservative — save resources
                                 use_online_cve=True,
                             )
                         except Exception as scan_exc:
-                            log.warning("[AutoScan] Scan failed on %s/%s: %s", repo.name, branch_name, scan_exc)
+                            log.warning("[ScanQueue] Scan failed %s/%s: %s", repo.name, branch_name, scan_exc)
                             continue
 
                         branch_safe = _make_json_safe(results)
-                        branch_findings = branch_safe.get("findings", [])
-                        for f in branch_findings:
+                        for f in branch_safe.get("findings", []):
                             f["branch"] = branch_name
-                        all_findings.extend(branch_findings)
+                        all_findings.extend(branch_safe.get("findings", []))
                         branches_scanned.append(branch_name)
-
-                        branch_stats = branch_safe.get("stats", {})
-                        for k, v in branch_stats.items():
+                        for k, v in branch_safe.get("stats", {}).items():
                             if isinstance(v, (int, float)):
                                 all_stats[k] = all_stats.get(k, 0) + v
                             elif k not in all_stats:
                                 all_stats[k] = v
 
-                    # Persist scan results — always call persist so repo.last_scan is updated
-                    # even if the repo is currently clean (0 findings).
-                    all_stats["repo_url"] = clone_url
-                    all_stats["source"] = "github"
-                    all_stats["branch"] = ", ".join(branches_scanned)
-                    all_stats["branches_scanned"] = branches_scanned
-                    all_stats["auto_scan"] = True
+                    duration_s = _t.time() - scan_start
+                    all_stats.update({
+                        "repo_url": clone_url,
+                        "source": "github",
+                        "branch": ", ".join(branches_scanned),
+                        "branches_scanned": branches_scanned,
+                        "auto_scan": True,
+                        "queue_entry_id": entry_id,
+                    })
 
+                    # Persist
                     try:
                         scan_db = next(get_db())
                         scan_id = _persist_scan_findings(
                             all_findings, "github", clone_url, all_stats, scan_db,
-                            scan_dir=temp_dir,   # pass live dir for context capture
+                            scan_dir=temp_dir,
                         )
-                        log.info("[AutoScan] %s — %d findings saved (scan #%d, branches: %s)",
-                                repo.name, len(all_findings), scan_id, branches_scanned)
+                        # Update commit hash + last_scan on repo
+                        fresh_repo = scan_db.query(Repository).filter(Repository.id == repo_id).first()
+                        if fresh_repo and head_sha:
+                            fresh_repo.last_scanned_commit = head_sha
+                        scan_db.commit()
+                        scan_db.close()
+
+                        _mark_entry(
+                            entry_id, ScanQueueStatus.DONE, None, db2,
+                            commit_hash=head_sha, duration_s=duration_s, scan_id=scan_id,
+                        )
+                        log.info(
+                            "[ScanQueue] #%d DONE — %s: %d findings, %.1fs, branches=%s",
+                            entry_id, repo.name, len(all_findings), duration_s, branches_scanned,
+                        )
                     except Exception as persist_exc:
-                        log.warning("[AutoScan] Persist failed for %s: %s", repo.name, persist_exc)
-                        # Still update last_scan timestamp so we don't immediately retry
-                        try:
-                            ts_db = next(get_db())
-                            ts_repo = ts_db.query(Repository).filter(Repository.id == repo.id).first()
-                            if ts_repo:
-                                ts_repo.last_scan = datetime.now(timezone.utc)
-                                ts_db.commit()
-                        except Exception:
-                            pass
+                        err = str(persist_exc)[:300]
+                        log.warning("[ScanQueue] Persist failed for %s: %s", repo.name, err)
+                        _retry_or_fail(entry_id, err, db2)
 
                 finally:
                     shutil.rmtree(temp_dir, ignore_errors=True)
 
-                # Small delay between repos
-                if not _auto_scan_stop.is_set():
-                    time.sleep(5)
+            finally:
+                db2.close()
+                db2 = None
 
-            log.info("[AutoScan] Cycle complete. Sleeping %ds...", _AUTO_SCAN_INTERVAL)
         except Exception as exc:
-            log.exception("[AutoScan] Unexpected error: %s", exc)
+            log.exception("[ScanQueue] Processor error: %s", exc)
+            if entry and db:
+                try:
+                    _retry_or_fail(entry.id, str(exc)[:300], db)
+                except Exception:
+                    pass
+        finally:
+            if db:
+                try:
+                    db.close()
+                except Exception:
+                    pass
 
-        _auto_scan_stop.wait(_AUTO_SCAN_INTERVAL)
+        # Brief pause between queue items
+        _queue_stop.wait(3)
 
-    log.info("[AutoScan] Background scanner stopped")
+    log.info("[ScanQueue] Processor stopped")
+
+
+def _mark_entry(entry_id, status, error, db,
+                commit_hash=None, duration_s=None, scan_id=None):
+    """Update a queue entry status in the given DB session."""
+    try:
+        e = db.query(ScanQueueEntry).filter(ScanQueueEntry.id == entry_id).first()
+        if e:
+            e.status       = status
+            e.finished_at  = datetime.now(timezone.utc)
+            e.last_error   = error
+            if commit_hash is not None:
+                e.commit_hash  = commit_hash
+            if duration_s is not None:
+                e.scan_duration_s = duration_s
+            if scan_id is not None:
+                e.scan_id = scan_id
+            db.commit()
+    except Exception as exc:
+        log.warning("[ScanQueue] _mark_entry failed: %s", exc)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
+_RETRY_BACKOFF_S = [60, 300, 900]   # 1m, 5m, 15m between retries
+
+def _retry_or_fail(entry_id, error, db):
+    """
+    Increment retry_count. Re-enqueue as PENDING with a backoff delay if retries
+    remain, else mark FAILED. Backoff prevents entry from being immediately
+    re-picked-up so it remains visible in the queue UI.
+    """
+    try:
+        e = db.query(ScanQueueEntry).filter(ScanQueueEntry.id == entry_id).first()
+        if not e:
+            return
+        e.retry_count += 1
+        e.last_error   = error
+        if e.retry_count >= e.max_retries:
+            e.status      = ScanQueueStatus.FAILED
+            e.finished_at = datetime.now(timezone.utc)
+            e.next_retry_at = None
+            log.warning("[ScanQueue] Entry #%d FAILED after %d retries: %s",
+                        entry_id, e.retry_count, error[:80])
+        else:
+            # Re-enqueue with backoff so UI can see it as PENDING
+            backoff_s = _RETRY_BACKOFF_S[min(e.retry_count - 1, len(_RETRY_BACKOFF_S) - 1)]
+            e.status        = ScanQueueStatus.PENDING
+            e.started_at    = None
+            e.next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=backoff_s)
+            log.info("[ScanQueue] Entry #%d re-enqueued (attempt %d/%d, retry in %ds)",
+                     entry_id, e.retry_count, e.max_retries, backoff_s)
+        db.commit()
+    except Exception as exc:
+        log.warning("[ScanQueue] _retry_or_fail error: %s", exc)
+        try:
+            db.rollback()
+        except Exception:
+            pass
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
     log.info("[API] Database initialized, server ready")
-    # Start auto-scan background thread
-    _auto_scan_stop.clear()
-    scan_thread = threading.Thread(target=_auto_scan_worker, daemon=True, name="auto-scan")
-    scan_thread.start()
-    log.info("[API] Auto-scan background service started")
+
+    # ── Startup cleanup: reset any RUNNING entries left over from a previous
+    # process that was killed/crashed. They will never complete, so reset them
+    # to PENDING so the queue processor can retry them.
+    try:
+        _startup_db = next(get_db())
+        try:
+            stale = (
+                _startup_db.query(ScanQueueEntry)
+                .filter(ScanQueueEntry.status == ScanQueueStatus.RUNNING)
+                .all()
+            )
+            if stale:
+                for _e in stale:
+                    _e.status     = ScanQueueStatus.PENDING
+                    _e.started_at = None
+                _startup_db.commit()
+                log.warning(
+                    "[API] Reset %d stale RUNNING queue entries to PENDING on startup",
+                    len(stale),
+                )
+        finally:
+            _startup_db.close()
+    except Exception as _cleanup_err:
+        log.warning("[API] Startup queue cleanup failed: %s", _cleanup_err)
+
+    _queue_stop.clear()
+
+    enqueue_thread = threading.Thread(
+        target=_enqueue_due_repos, daemon=True, name="scan-enqueuer"
+    )
+    process_thread = threading.Thread(
+        target=_process_queue, daemon=True, name="scan-processor"
+    )
+    enqueue_thread.start()
+    process_thread.start()
+    log.info("[API] Scan queue workers started (enqueuer + processor)")
+
+    # Start the continuous GNN training daemon (trains from existing DB labels
+    # immediately, then every 6 hours — works even when no scans are running)
+    if _FP_ENGINE_AVAILABLE:
+        try:
+            start_gnn_continuous_trainer()
+            log.info("[API] GNN continuous training daemon started")
+        except Exception as _gnn_err:
+            log.warning("[API] GNN daemon failed to start: %s", _gnn_err)
+
     yield
-    _auto_scan_stop.set()
-    log.info("[API] Server stopped, auto-scan signalled to stop")
+
+    _queue_stop.set()
+    log.info("[API] Server stopped, scan queue signalled to stop")
+
+
 
 
 app = FastAPI(
@@ -2000,6 +2376,7 @@ def _persist_scan_findings(
         existing_map[key] = ef
 
     seen_keys = set()
+    new_rows: list = []   # (Finding row, f_data dict) for GNN batch scoring
 
     def _capture_context(raw_file_path: str, line_num: int, stored_ctx: str) -> str:
         """Read ±35 lines (70 lines total) of source while temp dir is still alive.
@@ -2175,12 +2552,65 @@ def _persist_scan_findings(
             )
             db.add(row)
             db.flush()
+
+            # FP Feedback check: auto-suppress if pattern is known-false-positive
+            if _FP_ENGINE_AVAILABLE:
+                try:
+                    _fp_suppress, _fp_penalty = check_fp_pattern(f_data, db)
+                    if _fp_suppress:
+                        from datetime import datetime as _dt, timezone as _tz
+                        row.status           = VulnStatus.IGNORED
+                        row.ignore_category  = IgnoreCategory.FALSE_POSITIVE
+                        row.ignore_reason    = "[Auto] Known false positive pattern (learned from feedback)"
+                        row.ignored_at       = _dt.now(_tz.utc)
+                        log.info("[FPFeedback] Auto-suppressed new finding: rule=%s file=%s",
+                                 row.vuln_type, row.file_path)
+                    elif _fp_penalty > 0 and row.ml_confidence is not None:
+                        row.ml_confidence = max(0.0, (row.ml_confidence or 0) - _fp_penalty)
+                except Exception as _fp_exc:
+                    log.debug("[FPFeedback] check_fp_pattern non-fatal: %s", _fp_exc)
+
             event = VulnerabilityEvent(
                 finding_id=row.id, event_type=EventType.DETECTED,
                 notes=f"Scan #{scan.id}",
             )
             db.add(event)
             db.execute(scan_findings.insert().prefix_with("OR IGNORE").values(scan_id=scan.id, finding_id=row.id))
+            new_rows.append((row, f_data))
+
+    # ── GNN Batch Scoring (runs after all rows flushed) ────────────────────────
+    # Score every new finding in one batched forward pass through the GNN.
+    # Stores gnn_score on each row. Findings below FP_THRESHOLD get auto-suppressed.
+    if new_rows:
+        try:
+            from core.gnn_inference import get_inference_engine
+            _gnn = get_inference_engine()
+            _finding_dicts = [fd for _, fd in new_rows]
+            _scores = _gnn.score_findings_batch(_finding_dicts)
+            _n_scored = _n_suppressed = 0
+            for (row, _), score in zip(new_rows, _scores):
+                try:
+                    row.gnn_score = round(score, 4)
+                    _n_scored += 1
+                    # Auto-suppress clear FPs only when a well-trained model is loaded
+                    if (_gnn.model_loaded
+                            and score <= float(os.getenv("GNN_FP_THRESHOLD", "0.30"))
+                            and row.status == VulnStatus.OPEN):
+                        row.status          = VulnStatus.IGNORED
+                        row.ignore_category = IgnoreCategory.FALSE_POSITIVE
+                        row.ignore_reason   = (
+                            f"[GNN] Auto-suppressed: TP probability {score:.2f} "
+                            f"≤ threshold {os.getenv('GNN_FP_THRESHOLD','0.30')} "
+                            f"(model F1={_gnn.model_f1:.3f})"
+                        )
+                        row.ignored_at = datetime.now(timezone.utc)
+                        _n_suppressed += 1
+                except Exception:
+                    pass
+            log.info("[GNNInfer] Scored %d findings | suppressed %d FPs | model_loaded=%s f1=%.3f",
+                     _n_scored, _n_suppressed, _gnn.model_loaded, _gnn.model_f1)
+        except Exception as _gnn_exc:
+            log.debug("[GNNInfer] Scoring skipped (non-fatal): %s", _gnn_exc)
 
     # Mark FIXED: existing OPEN findings NOT seen
     for key, ef in existing_map.items():
@@ -2427,6 +2857,47 @@ def get_vulnerability(
     return d
 
 
+@app.get("/api/vulnerabilities/{vuln_id}/gnn-graph")
+def get_vulnerability_gnn_graph(
+    vuln_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Return the GNN taint traversal path for a GNN-detected finding.
+
+    Tries stored traversal_path first; falls back to live CPG rebuild.
+    """
+    f = db.query(Finding).filter(Finding.id == vuln_id).first()
+    if not f:
+        raise HTTPException(status_code=404, detail="Vulnerability not found")
+
+    # Live path: rebuild CPG from the source file on demand
+    if f.file_path and f.vuln_type:
+        try:
+            from core.gnn.gnn_scanner import scan_file_gnn
+            gnn_findings, _meta = scan_file_gnn(f.file_path)
+            for gf in gnn_findings:
+                if (gf.get("line_number") == f.line_number
+                        and gf.get("vuln_type") == f.vuln_type):
+                    tp = gf.get("traversal_path", [])
+                    return {
+                        "traversal_path":     tp,
+                        "scan_type":          "GNN",
+                        "taint_score":        gf.get("taint_score", 0.0),
+                        "path_length":        len(tp),
+                        "sanitizer_distance": gf.get("sanitizer_distance", 99),
+                        "ml_confidence":      gf.get("ml_confidence", 0.0),
+                        "gnn_model":          "deterministic-v1",
+                    }
+        except Exception as exc:
+            log.warning("[GNN] Live graph build failed for %d: %s", vuln_id, exc)
+
+    raise HTTPException(
+        status_code=404,
+        detail="GNN taint path not available — enable GNN or re-scan with OWASPGUARD_GNN_ENABLED=true"
+    )
+
+
 # ── Ignore System ──────────────────────────────────────────────────────────
 
 class IgnoreRequest(BaseModel):
@@ -2470,6 +2941,14 @@ def ignore_vulnerability(
     )
     db.add(event)
     db.commit()
+
+    # FP Feedback Loop: record dismissal and learn from it
+    if cat == IgnoreCategory.FALSE_POSITIVE and _FP_ENGINE_AVAILABLE:
+        try:
+            record_fp_feedback(f, current_user.id, body.reason.strip(), db)
+        except Exception as _fp_exc:
+            log.warning("[FPFeedback] Non-fatal error recording feedback: %s", _fp_exc)
+
     return {
         "message": f"Vulnerability {vuln_id} ignored",
         "status": "IGNORED",
@@ -2585,6 +3064,7 @@ def _finding_to_review_dict(f: "Finding") -> dict:
         "ml_confidence": f.ml_confidence,
         "ai_verdict": f.ai_verdict,
         "ai_confidence": f.ai_confidence,
+        "gnn_score": f.gnn_score,
         "scan_type": f.scan_type or "",
         "rule_id": f.rule_id or "",
         "package": f.package or "",
@@ -2642,7 +3122,9 @@ def _run_ai_review_task(admin_id: int, mode: str = "full", threshold: float = No
     if threshold is None:
         threshold = AI_REVIEW_THRESHOLD if _SCORER_AVAILABLE else 0.55
 
-    _FP_SUPPRESS_CONF = 0.75
+    # Require very high confidence for auto-suppression — heuristics alone must NOT suppress.
+    # Ollama must genuinely confirm the FP verdict at this threshold.
+    _FP_SUPPRESS_CONF = 0.88
 
     db = None
     try:
@@ -2754,6 +3236,11 @@ def _run_ai_review_task(admin_id: int, mode: str = "full", threshold: float = No
                     user_id=admin_id,
                     notes=reason_text[:500],
                 ))
+                # ── Auto-learn: feed this AI FP verdict into the FP pattern engine ──
+                try:
+                    record_fp_feedback(f, admin_id, f"[AI-triage] {reasoning[:200]}", db)
+                except Exception as _fpe:
+                    log.debug("[AIReview] FP auto-learn failed for %s: %s", f.id, _fpe)
                 entry["action"] = "suppressed"
                 return entry, "suppressed"
             elif verdict == "UNCERTAIN":
@@ -2790,17 +3277,46 @@ def _run_ai_review_task(admin_id: int, mode: str = "full", threshold: float = No
                 (parsed.get("reasoning") or "")[:500],
             )
 
-        # ── STAGE 1: Heuristic fast-pass (synchronous, instant) ──────────────
-        heuristic_queue  = []   # needs Ollama
-        immediate_results = []   # resolved by heuristic alone
+        # ── STAGE 1: Absolute-certainty fast-pass (lock files, hashes ONLY) ──
+        # IMPORTANT: Only suppress findings we are 99%+ certain are FPs.
+        # This is intentionally narrow: test files, env-var lookups, ambiguous
+        # findings all go to Ollama for genuine AI review.
+        # Heuristic alone must NEVER suppress a real vulnerability.
+        heuristic_queue  = []   # all findings going to Ollama
+        immediate_results = []   # absolute certainty FPs (lock files, hash lines)
         fid_to_finding = {f.id: (f, score) for f, score in queue}
+
+        def _is_absolute_certain_fp(fdict: dict) -> bool:
+            """Ultra-conservative pre-filter — only 99%+ certain FPs.
+            Lock files and base64 integrity hashes are the only safe auto-skips.
+            Everything else must go through Ollama."""
+            import os as _os, re as _re
+            file_path = (fdict.get('file_path') or '').lower()
+            fname = _os.path.basename(file_path)
+            line  = (fdict.get('line_content') or fdict.get('code_snippet') or '').strip()
+            # Absolute certainty: package lock / manifest files
+            _LOCK_FILES = {
+                'package-lock.json', 'yarn.lock', 'npm-shrinkwrap.json',
+                'pipfile.lock', 'poetry.lock', 'gemfile.lock', 'composer.lock',
+                'cargo.lock', 'go.sum', 'pnpm-lock.yaml',
+            }
+            if fname.lower() in _LOCK_FILES:
+                return True
+            # Absolute certainty: SHA-integrity hash lines in JSON
+            if _re.search(r'(?:sha\d+|md5)-[A-Za-z0-9+/=]{30,}', line, _re.IGNORECASE):
+                return True
+            # Absolute certainty: minified/compiled files
+            for ext in ('.min.js', '.min.css', '.pyc'):
+                if fname.endswith(ext):
+                    return True
+            return False
 
         for f, pre_score in queue:
             fdict = _finding_to_review_dict(f)
-            if _SCORER_AVAILABLE and _is_obvious_false_positive(fdict):
+            if _is_absolute_certain_fp(fdict):
                 entry, action = _apply_verdict_to_db(
-                    f, "FALSE_POSITIVE", 0.92,
-                    "Heuristic: definitive FP (lock file / hash / comment / env-var / test file).",
+                    f, "FALSE_POSITIVE", 0.96,
+                    "Absolute certainty FP: lock file / compiled file / integrity hash — not executable code.",
                     pre_score, mode,
                 )
                 immediate_results.append(entry)
@@ -2808,6 +3324,8 @@ def _run_ai_review_task(admin_id: int, mode: str = "full", threshold: float = No
                 elif action == "uncertain": uncertain += 1
                 else: kept += 1
             else:
+                # Everything else — including test files, env-var lookups, comments —
+                # goes to Ollama for genuine AI review.
                 heuristic_queue.append((f.id, fdict, pre_score))
 
         # Commit Stage 1 results immediately
@@ -2822,29 +3340,37 @@ def _run_ai_review_task(admin_id: int, mode: str = "full", threshold: float = No
                 _ai_review_state["uncertain"]  = uncertain
                 _ai_review_state["results"]    = recent_results[-50:]
 
-        log.info("[AIReview] Stage 1 done — %d heuristic, %d to Ollama",
+        log.info("[AIReview] Stage 1 done — %d absolute-certainty FPs, %d queued for Ollama",
                  len(immediate_results), len(heuristic_queue))
 
         # ── STAGE 2: Parallel Ollama verification ─────────────────────────────
         if heuristic_queue:
             if not ollama_ok:
-                # Ollama unavailable — fall back to heuristic for all remaining
+                # ── IMPORTANT: Ollama unavailable — DO NOT suppress via heuristics ──
+                # When AI review is not available, we CANNOT make suppression decisions.
+                # Mark all findings as NEEDS_REVIEW so a human can triage them.
+                log.warning("[AIReview] Ollama unavailable — flagging %d findings for human review (no auto-suppression)",
+                            len(heuristic_queue))
                 for fid, fdict, pre_score in heuristic_queue:
                     f = fid_to_finding[fid][0]
-                    if _SCORER_AVAILABLE:
-                        parsed = _heuristic_classify(fdict)
-                    else:
-                        parsed = {"verdict": "UNCERTAIN", "confidence": 0.30, "reasoning": "Ollama unavailable."}
-                    entry, action = _apply_verdict_to_db(
-                        f, parsed.get("verdict", "UNCERTAIN"),
-                        float(parsed.get("confidence", 0.30)),
-                        (parsed.get("reasoning") or "")[:500],
-                        pre_score, mode,
-                    )
+                    # Flag for human review — never suppress without AI confirmation
+                    f.verification_status = "NEEDS_REVIEW"
+                    f.ai_verdict          = "UNCERTAIN"
+                    f.ai_confidence       = 0.0
+                    f.ai_reasoning        = "[Ollama unavailable] Flagged for manual review — no automated verdict possible."
+                    entry = {
+                        "id": f.id,
+                        "file_path": f.file_path or "",
+                        "vuln_type": f.vuln_type or "",
+                        "severity": f.severity or "MEDIUM",
+                        "pre_score": pre_score,
+                        "verdict": "UNCERTAIN",
+                        "confidence": 0.0,
+                        "reasoning": "Ollama unavailable — flagged for manual review.",
+                        "action": "needs_review",
+                    }
                     recent_results.append(entry)
-                    if action == "suppressed": suppressed += 1
-                    elif action == "uncertain": uncertain += 1
-                    else: kept += 1
+                    uncertain += 1
                     done_count[0] += 1
 
                     with _ai_review_lock:
@@ -2854,7 +3380,7 @@ def _run_ai_review_task(admin_id: int, mode: str = "full", threshold: float = No
                         _ai_review_state["uncertain"]  = uncertain
                         _ai_review_state["results"]    = recent_results[-50:]
 
-                    if done_count[0] % 5 == 0:
+                    if done_count[0] % 10 == 0:
                         _commit_with_retry(db)
             else:
                 # Parallel Ollama verification with `workers` threads
@@ -3319,6 +3845,7 @@ def _finding_to_dict(f: Finding) -> dict:
         "ml_confidence": f.ml_confidence,
         "ai_verdict": f.ai_verdict,
         "ai_confidence": f.ai_confidence,
+        "gnn_score":      f.gnn_score,
         "ai_reasoning": f.ai_reasoning,
         "verification_status": f.verification_status or "UNVERIFIED",
         "remediation": f.remediation,
@@ -3516,23 +4043,21 @@ async def generate_pdf_report(request: PdfReportRequest, background_tasks: Backg
 
 # ============================= STATIC FILES ================================
 
-_repo_root = project_root.parent
+_repo_root = _outer_dir  # outer: .../OWASPGuard
 _candidates = [
-    project_root / "frontend" / "dist",
-    _repo_root / "frontend" / "dist",
-    project_root / "web",
+    _inner_dir / "frontend" / "dist",   # .../OWASPGuard/OWASPGuard/frontend/dist
+    Path(_repo_root) / "frontend" / "dist",
+    _inner_dir / "web",
 ]
 static_dir = next(
     (d for d in _candidates if d.exists() and (d / "index.html").exists()), None
 )
-if static_dir:
-    # Catch-all for SPA routing — serve index.html for any non-API, non-file route
-    @app.get("/{full_path:path}")
-    async def serve_spa(full_path: str):
-        file_path = static_dir / full_path
-        if file_path.exists() and file_path.is_file():
-            return FileResponse(str(file_path))
-        return FileResponse(str(static_dir / "index.html"))
+# NOTE: The SPA catch-all route (/{full_path:path}) is intentionally registered
+# at the BOTTOM of this file, after all API routes. FastAPI matches routes in
+# registration order — placing it here would shadow all routes defined below.
+
+
+
 
 
 def main():
@@ -3542,3 +4067,418 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ===========================================================================
+# FP Feedback Loop API
+# ===========================================================================
+
+@app.get("/api/fp-feedback/metrics")
+def fp_feedback_metrics(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """FP feedback metrics: per-rule rates, trend, suppressed patterns, retrain history."""
+    return get_fp_metrics(db) if _FP_ENGINE_AVAILABLE else {"error": "FP engine not available"}
+
+
+@app.get("/api/gnn/training-progress")
+def gnn_training_progress(current_user: User = Depends(require_admin)):
+    """
+    Real-time GNN training progress.
+    Polls the in-memory progress state updated per-epoch by gnn_trainer.py.
+    """
+    try:
+        from core.gnn_trainer import get_training_progress
+        return get_training_progress()
+    except Exception as exc:
+        return {"is_running": False, "phase": "unavailable", "error": str(exc)}
+
+
+@app.post("/api/gnn/trigger-training")
+def gnn_trigger_training(current_user: User = Depends(require_admin)):
+    """Manually trigger a GNN training run from the UI."""
+    try:
+        from core.gnn_trainer import get_training_progress, train_from_feedback
+        prog = get_training_progress()
+        if prog.get("is_running"):
+            return {"status": "already_running", "phase": prog.get("phase")}
+
+        # Count total labels for the trigger
+        db = next(get_db())
+        try:
+            from api.db import FPFeedback, FPPattern, Finding
+            n = (
+                db.query(FPFeedback).count()
+                + db.query(FPPattern).filter_by(auto_suppressed=True).count()
+                + db.query(Finding).filter(
+                    Finding.ai_verdict.in_(["TRUE_POSITIVE", "FALSE_POSITIVE"])
+                ).count()
+            )
+        finally:
+            db.close()
+
+        t = threading.Thread(
+            target=train_from_feedback, args=(n,), daemon=True, name="gnn-manual-train"
+        )
+        t.start()
+        log.info("[GNN] Manual training run triggered by admin (labels=%d)", n)
+        return {"status": "started", "label_count": n}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+
+@app.get("/api/fp-feedback/patterns")
+def fp_feedback_patterns(
+    limit: int = 50,
+    only_candidates: bool = False,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """List learned FP patterns (paginated)."""
+    q = db.query(FPPattern)
+    if only_candidates:
+        q = q.filter_by(whitelist_candidate=True, whitelist_approved=False)
+    patterns = q.order_by(FPPattern.dismiss_count.desc()).limit(limit).all()
+    return [
+        {
+            "fingerprint":       p.fingerprint,
+            "rule_id":           p.rule_id,
+            "file_extension":    p.file_extension,
+            "ast_node_type":     p.ast_node_type,
+            "dismiss_count":     p.dismiss_count,
+            "repo_count":        p.repo_count,
+            "confidence_decay":  p.confidence_decay,
+            "auto_suppressed":   p.auto_suppressed,
+            "whitelist_candidate": p.whitelist_candidate,
+            "whitelist_approved":  p.whitelist_approved,
+            "example_code":      p.example_code,
+            "first_seen":        p.first_seen.isoformat() if p.first_seen else None,
+            "last_seen":         p.last_seen.isoformat() if p.last_seen else None,
+        }
+        for p in patterns
+    ]
+
+
+@app.post("/api/fp-feedback/patterns/{fingerprint}/promote")
+def fp_promote_to_whitelist(
+    fingerprint: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """Admin: approve a pattern for the global whitelist (always suppressed)."""
+    p = db.query(FPPattern).filter_by(fingerprint=fingerprint).first()
+    if not p:
+        raise HTTPException(404, "Pattern not found")
+    p.whitelist_approved    = True
+    p.whitelist_approved_by = current_user.id
+    p.whitelist_approved_at = datetime.now(timezone.utc)
+    p.auto_suppressed       = True   # ensure suppression is active
+    db.commit()
+    log.info("[FPFeedback] Pattern whitelisted by %s: rule=%s fp=%s…", current_user.username, p.rule_id, fingerprint[:12])
+    return {"message": "Pattern added to global whitelist", "fingerprint": fingerprint}
+
+
+@app.post("/api/fp-feedback/patterns/{fingerprint}/reject")
+def fp_reject_whitelist(
+    fingerprint: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """Admin: reject a whitelist promotion candidate (keeps auto-suppress, not globally whitelisted)."""
+    p = db.query(FPPattern).filter_by(fingerprint=fingerprint).first()
+    if not p:
+        raise HTTPException(404, "Pattern not found")
+    p.whitelist_candidate = False
+    db.commit()
+    return {"message": "Whitelist promotion rejected", "fingerprint": fingerprint}
+
+
+@app.delete("/api/fp-feedback/patterns/{fingerprint}/unsuppress")
+def fp_unsuppress_pattern(
+    fingerprint: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """Admin: reverse auto-suppression for a pattern (useful if suppression was incorrect)."""
+    p = db.query(FPPattern).filter_by(fingerprint=fingerprint).first()
+    if not p:
+        raise HTTPException(404, "Pattern not found")
+    p.auto_suppressed       = False
+    p.whitelist_approved    = False
+    p.whitelist_candidate   = False
+    p.suppressed_at         = None
+    p.confidence_decay      = 0.0
+    db.commit()
+    log.info("[FPFeedback] Pattern un-suppressed by %s: fp=%s…", current_user.username, fingerprint[:12])
+    return {"message": "Pattern suppression removed", "fingerprint": fingerprint}
+
+
+@app.get("/api/fp-feedback/retrain-history")
+def fp_retrain_history(
+    limit: int = 10,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """Audit log of GNN retraining runs."""
+    runs = db.query(FPRetrainRun).order_by(FPRetrainRun.triggered_at.desc()).limit(limit).all()
+    return [
+        {
+            "triggered_at":  r.triggered_at.isoformat(),
+            "training_size": r.training_size,
+            "f1_before":     r.f1_before,
+            "f1_after":      r.f1_after,
+            "model_swapped": r.model_swapped,
+            "duration_s":    r.duration_s,
+            "notes":         r.notes,
+        }
+        for r in runs
+    ]
+
+
+# ===========================================================================
+# Scan Queue API  (Feature 1)
+# ===========================================================================
+
+@app.get("/api/scan-queue/status")
+def scan_queue_status(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Live queue snapshot:
+      - counts: status breakdown
+      - entries: last 50 actual queue entries (PENDING/RUNNING/DONE/FAILED/SKIPPED)
+      - upcoming: repos that are due for scanning but not yet in the queue
+      - repos_summary: total repos + scan state for all repos
+    """
+    counts = {s.value: 0 for s in ScanQueueStatus}
+    for s in ScanQueueStatus:
+        counts[s.value] = db.query(ScanQueueEntry).filter(ScanQueueEntry.status == s).count()
+
+    # Last 50 queue entries (all statuses), newest first
+    recent = (
+        db.query(ScanQueueEntry)
+        .order_by(ScanQueueEntry.enqueued_at.desc())
+        .limit(50)
+        .all()
+    )
+
+    def _fmt(e):
+        repo_name = e.repository.name if e.repository else f"repo#{e.repo_id}"
+        return {
+            "id":              e.id,
+            "repo_id":         e.repo_id,
+            "repo_name":       repo_name,
+            "status":          e.status.value,
+            "priority":        e.priority,
+            "enqueued_at":     e.enqueued_at.isoformat()  if e.enqueued_at  else None,
+            "started_at":      e.started_at.isoformat()   if e.started_at   else None,
+            "finished_at":     e.finished_at.isoformat()  if e.finished_at  else None,
+            "retry_count":     e.retry_count,
+            "max_retries":     e.max_retries,
+            "last_error":      e.last_error,
+            "commit_hash":     e.commit_hash,
+            "scan_duration_s": e.scan_duration_s,
+            "triggered_by":    e.triggered_by,
+            "next_retry_at":   e.next_retry_at.isoformat() if getattr(e, 'next_retry_at', None) else None,
+        }
+
+    # Repos NOT currently in queue — compute "upcoming" schedule
+    now = datetime.now(timezone.utc)
+    active_repo_ids = {
+        row.repo_id
+        for row in db.query(ScanQueueEntry.repo_id).filter(
+            ScanQueueEntry.status.in_([ScanQueueStatus.PENDING, ScanQueueStatus.RUNNING])
+        ).all()
+    }
+
+    all_repos = db.query(Repository).all()
+    upcoming = []
+    for repo in all_repos:
+        if repo.id in active_repo_ids:
+            continue  # already queued
+
+        interval = repo.scan_interval or 28800  # default 8h
+        if repo.last_scan is None:
+            # Never scanned — due immediately
+            due_in_s = 0
+            overdue  = True
+        else:
+            last = repo.last_scan
+            if last.tzinfo is None:
+                last = last.replace(tzinfo=timezone.utc)
+            elapsed = (now - last).total_seconds()
+            due_in_s = max(0, interval - elapsed)
+            overdue  = elapsed >= interval
+
+        upcoming.append({
+            "repo_id":       repo.id,
+            "repo_name":     repo.name,
+            "last_scan":     repo.last_scan.isoformat() if repo.last_scan else None,
+            "scan_interval": interval,
+            "due_in_s":      round(due_in_s),
+            "overdue":       overdue,
+            "has_github":    bool(repo.url and "github.com" in (repo.url or "")),
+        })
+
+    # Sort: overdue first, then by due_in_s ascending
+    upcoming.sort(key=lambda r: (not r["overdue"], r["due_in_s"]))
+
+    return {
+        "counts":   counts,
+        "entries":  [_fmt(e) for e in recent],
+        "upcoming": upcoming[:30],   # cap at 30
+        "total_repos": len(all_repos),
+    }
+
+
+
+@app.post("/api/scan-queue/repos/{repo_id}/enqueue")
+def scan_queue_force_enqueue(
+    repo_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """Admin: force-enqueue a repo immediately (priority=1 — front of queue)."""
+    repo = db.query(Repository).filter(Repository.id == repo_id).first()
+    if not repo:
+        raise HTTPException(404, "Repository not found")
+
+    existing = (
+        db.query(ScanQueueEntry)
+        .filter(
+            ScanQueueEntry.repo_id == repo_id,
+            ScanQueueEntry.status.in_([ScanQueueStatus.PENDING, ScanQueueStatus.RUNNING]),
+        )
+        .first()
+    )
+    if existing:
+        return {"message": "Already queued", "entry_id": existing.id, "status": existing.status.value}
+
+    entry = ScanQueueEntry(
+        repo_id      = repo_id,
+        status       = ScanQueueStatus.PENDING,
+        priority     = 1,
+        enqueued_at  = datetime.now(timezone.utc),
+        triggered_by = f"user:{current_user.username}",
+    )
+    db.add(entry)
+    db.commit()
+    db.refresh(entry)
+    log.info("[ScanQueue] Force-enqueued repo %s by %s", repo.name, current_user.username)
+    return {"message": "Enqueued", "entry_id": entry.id}
+
+
+@app.delete("/api/scan-queue/entries/{entry_id}")
+def scan_queue_cancel(
+    entry_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """Admin: cancel a PENDING queue entry."""
+    entry = db.query(ScanQueueEntry).filter(ScanQueueEntry.id == entry_id).first()
+    if not entry:
+        raise HTTPException(404, "Queue entry not found")
+    if entry.status != ScanQueueStatus.PENDING:
+        raise HTTPException(400, f"Cannot cancel entry with status {entry.status.value}")
+    db.delete(entry)
+    db.commit()
+    return {"message": "Entry cancelled", "entry_id": entry_id}
+
+
+@app.post("/api/scan-queue/reset-stuck")
+def scan_queue_reset_stuck(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """Admin: reset all RUNNING entries to PENDING.
+
+    Use this when the server was restarted mid-scan and entries are permanently
+    stuck in RUNNING state (the processor only looks for PENDING entries).
+    """
+    stale = (
+        db.query(ScanQueueEntry)
+        .filter(ScanQueueEntry.status == ScanQueueStatus.RUNNING)
+        .all()
+    )
+    reset_count = 0
+    for e in stale:
+        e.status     = ScanQueueStatus.PENDING
+        e.started_at = None
+        reset_count += 1
+    db.commit()
+    log.info("[ScanQueue] Admin %s reset %d stuck RUNNING entries to PENDING",
+             current_user.username, reset_count)
+    return {"message": f"Reset {reset_count} stuck entries to PENDING", "reset_count": reset_count}
+
+
+@app.get("/api/scan-queue/history")
+def scan_queue_history(
+    limit: int = 50,
+    repo_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Paginated history of completed/failed/skipped queue entries."""
+    q = (
+        db.query(ScanQueueEntry)
+        .filter(ScanQueueEntry.status.in_([
+            ScanQueueStatus.DONE, ScanQueueStatus.FAILED, ScanQueueStatus.SKIPPED,
+        ]))
+        .order_by(ScanQueueEntry.finished_at.desc())
+    )
+    if repo_id is not None:
+        q = q.filter(ScanQueueEntry.repo_id == repo_id)
+    entries = q.limit(min(limit, 200)).all()
+    return [
+        {
+            "id":              e.id,
+            "repo_id":         e.repo_id,
+            "repo_name":       e.repository.name if e.repository else f"repo#{e.repo_id}",
+            "status":          e.status.value,
+            "enqueued_at":     e.enqueued_at.isoformat()  if e.enqueued_at  else None,
+            "started_at":      e.started_at.isoformat()   if e.started_at   else None,
+            "finished_at":     e.finished_at.isoformat()  if e.finished_at  else None,
+            "commit_hash":     e.commit_hash,
+            "scan_duration_s": e.scan_duration_s,
+            "retry_count":     e.retry_count,
+            "last_error":      e.last_error,
+            "triggered_by":    e.triggered_by,
+        }
+        for e in entries
+    ]
+
+
+# ===========================================================================
+# SPA Catch-All — MUST be registered last so all /api/* routes take priority
+# ===========================================================================
+# FastAPI matches routes in registration order. The wildcard /{full_path:path}
+# would shadow any route registered after it, so it belongs at the very end.
+if static_dir:
+    @app.get("/{full_path:path}")
+    async def serve_spa(full_path: str):
+        # Never serve HTML for API paths — let FastAPI return 404 naturally
+        if full_path.startswith("api/"):
+            from fastapi import HTTPException
+            raise HTTPException(status_code=404, detail=f"API endpoint not found: /{full_path}")
+        file_path = static_dir / full_path
+        if file_path.exists() and file_path.is_file():
+            suffix = file_path.suffix.lower()
+            is_hashed = suffix in (".js", ".css", ".woff2") and "-" in file_path.stem
+            headers = (
+                {"Cache-Control": "public, max-age=31536000, immutable"}
+                if is_hashed
+                else {"Cache-Control": "no-cache, no-store, must-revalidate"}
+            )
+            return FileResponse(str(file_path), headers=headers)
+        # SPA fallback — serve index.html for client-side routes
+        return FileResponse(
+            str(static_dir / "index.html"),
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma":        "no-cache",
+                "Expires":       "0",
+            },
+        )

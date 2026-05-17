@@ -56,6 +56,15 @@ except ImportError:
     IAC_AVAILABLE = False
     IaCScanner = None
 
+# Try to import GNN scanner
+try:
+    from core.gnn.gnn_scanner import scan_directory_gnn, GNN_ENABLED
+    GNN_AVAILABLE = True
+except ImportError:
+    GNN_AVAILABLE = False
+    GNN_ENABLED = False
+    scan_directory_gnn = None
+
 # Try to import context-aware scanner
 try:
     from scanners.context_patterns import run_context_analysis
@@ -233,6 +242,9 @@ class ScanOrchestrator:
             self.ml_classifier = VulnerabilityClassifier()
         except:
             self.ml_classifier = None
+
+        # GNN scanner (feature-flagged; enabled via OWASPGUARD_GNN_ENABLED=true)
+        self._gnn_enabled = GNN_AVAILABLE and GNN_ENABLED
     
     def scan(self) -> Dict:
         """
@@ -273,9 +285,13 @@ class ScanOrchestrator:
         # Phase 6: Infrastructure-as-Code Scanning
         print("\n[*] Phase 6: Infrastructure-as-Code Scanning")
         self._run_iac_scan()
-        
-        # Phase 7: AI Verification (runs on ALL findings from ALL phases)
-        print("\n[*] Phase 7: AI Verification")
+
+        # Phase 7: GNN Structural Taint Analysis
+        print("\n[*] Phase 7: GNN Structural Taint Analysis")
+        self._run_gnn_scan()
+
+        # Phase 8: AI Verification (runs on ALL findings from ALL phases)
+        print("\n[*] Phase 8: AI Verification")
         self._run_ai_verification()
         
         scan_duration = time.time() - start_time
@@ -815,6 +831,64 @@ class ScanOrchestrator:
                 print("[+] IaC scan: No infrastructure issues found")
         except Exception as exc:
             print(f"[!] IaC scan error: {exc}")
+
+    def _run_gnn_scan(self):
+        """Phase 7: GNN structural taint analysis.
+
+        Runs only when OWASPGUARD_GNN_ENABLED=true.
+        Findings are merged with deduplication against existing SAST results
+        so the same (file, line, vuln_type) is never reported twice.
+        """
+        if not self._gnn_enabled or scan_directory_gnn is None:
+            print("[!] GNN scanner disabled — set OWASPGUARD_GNN_ENABLED=true to enable")
+            return
+
+        try:
+            gnn_findings, meta = scan_directory_gnn(
+                self.project_path,
+                langs=self.languages,
+            )
+        except Exception as exc:
+            print(f"[!] GNN scan error: {exc}")
+            return
+
+        if not gnn_findings:
+            print(f"[+] GNN scan: No findings "
+                  f"({meta.get('gnn_files_scanned', 0)} files scanned, "
+                  f"{meta.get('gnn_files_skipped', 0)} skipped)")
+            return
+
+        # ── Dedup: skip GNN finding if SAST already found same (file, line, type) ──
+        existing_keys: set[tuple] = set()
+        for f in self.findings:
+            vt = self._normalize_vuln_type(f)
+            existing_keys.add((
+                f.get("file_path", ""),
+                int(f.get("line_number", 0)),
+                vt,
+            ))
+
+        new_count = 0
+        for gf in gnn_findings:
+            vt = self._normalize_vuln_type(gf)
+            key = (gf.get("file_path", ""), int(gf.get("line_number", 0)), vt)
+            if key in existing_keys:
+                continue  # SAST already caught this — skip duplicate
+            self.findings.append(gf)
+            existing_keys.add(key)
+            new_count += 1
+
+        print(
+            f"[+] GNN scan: {new_count} new findings added "
+            f"({len(gnn_findings) - new_count} duplicates suppressed) | "
+            f"files={meta.get('gnn_files_scanned', 0)} "
+            f"skipped={meta.get('gnn_files_skipped', 0)} "
+            f"suppressed_by_threshold={meta.get('gnn_findings_suppressed', 0)} "
+            f"avg_taint={meta.get('gnn_avg_taint_score', 0.0):.3f}"
+        )
+        # Store meta on scan_stats for API visibility
+        self.scan_stats["gnn_meta"] = meta
+
 
     def _run_cross_file_taint_scan(self):
         """Phase 0: Run project-wide cross-file taint analysis."""
