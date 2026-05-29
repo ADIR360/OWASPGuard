@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import threading
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -70,16 +71,24 @@ def _extract_ast_node_type(finding: dict) -> str:
     ctx = (finding.get("context_window") or finding.get("code_snippet") or "").strip()
     ext = _file_extension(finding.get("file_path", ""))
 
+    # NVD / synthetic findings have no real source file — skip AST entirely
+    fp = finding.get("file_path", "")
+    if str(fp).startswith(("nvd://", "http://", "https://", "synthetic:", "")):
+        if not ext:  # no file extension → not source code
+            return "Unknown"
+
     # JSX/JS heuristics
     if ext in (".jsx", ".tsx"):
         if re.search(r'href\s*=|src\s*=|<a\s', ctx, re.I):
             return "JsxAttribute"
         if re.search(r'<\w+[^>]*>', ctx):
             return "JsxElement"
-    # Python heuristics
-    if ext == ".py":
+    # Python heuristics — only attempt on short, single-line snippets
+    if ext == ".py" and ctx and len(ctx) < 300 and "\n" not in ctx:
         try:
-            tree = _ast.parse(ctx, mode="eval")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = _ast.parse(ctx, mode="eval")
             return type(tree.body).__name__
         except Exception:
             pass

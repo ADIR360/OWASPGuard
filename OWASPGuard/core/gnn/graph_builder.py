@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import logging
 import re
+import warnings
 from typing import Any
 import networkx as nx
 from core.gnn.vuln_patterns import TAINT_SOURCES, TAINT_SINKS, SANITIZERS
@@ -226,8 +227,17 @@ class _PyVisitor(ast.NodeVisitor):
 
 
 def _build_python_cpg(source: str, graph: nx.DiGraph, file_path: str):
+    # Skip non-Python "files" — NVD samples use nvd://CVE-... as file_path
+    # and the source is a CVE description, not Python code.
+    if not str(file_path).endswith((".py", ".pyw")) and (
+        str(file_path).startswith(("nvd://", "http://", "https://", "synthetic:"))
+        or ":" not in str(file_path)[-6:]  # no extension at all
+    ):
+        return
     try:
-        tree = ast.parse(source, filename=file_path)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(source, filename=file_path)
     except SyntaxError as e:
         log.debug("[CPG-Py] SyntaxError %s: %s", file_path, e); return
     v = _PyVisitor(graph, source, file_path)

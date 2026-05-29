@@ -146,9 +146,11 @@ def _normalize_github_url(url: str) -> str:
     return url
 
 
-def _inject_token_into_url(clone_url: str, token: str) -> str:
+def _inject_token_into_url(clone_url: str, token: str, force_x_access_token: bool = False) -> str:
     if token and clone_url.startswith("https://github.com/"):
         repo_path = clone_url[len("https://github.com/"):]
+        if force_x_access_token or token.startswith(("github_pat_", "ghp_", "gho_", "ghu_", "ghr_", "ghs_")):
+            return f"https://x-access-token:{token}@github.com/{repo_path}"
         return f"https://{token}@github.com/{repo_path}"
     return clone_url
 
@@ -576,6 +578,32 @@ def _process_queue():
                         err = str(clone_exc)[:400]
                         err_lower = err.lower()
                         log.warning("[ScanQueue] Clone failed for %s: %s", repo.name, err[:200])
+                        if repo_token and not auth_url.startswith("https://x-access-token:") and any(
+                            keyword in err_lower for keyword in ["write access", "authentication", "access denied", "403", "401"]
+                        ):
+                            alt_auth_url = _inject_token_into_url(clone_url, repo_token, force_x_access_token=True)
+                            log.info("[ScanQueue] Retrying clone with x-access-token auth for %s", repo.name)
+                            try:
+                                clone_cmd = [
+                                    "git", "clone", "-v", "--depth=1",
+                                    "--", alt_auth_url, temp_dir,
+                                ]
+                                _result = _sp.run(
+                                    clone_cmd,
+                                    capture_output=True,
+                                    timeout=120,
+                                )
+                                if _result.returncode == 0:
+                                    git_repo = git.Repo(temp_dir)
+                                else:
+                                    stderr_txt = _result.stderr.decode("utf-8", errors="replace").strip()
+                                    raise RuntimeError(
+                                        f"git clone exit {_result.returncode}: {stderr_txt[:300]}"
+                                    )
+                            except Exception as retry_exc:
+                                err = str(retry_exc)[:400]
+                                log.warning("[ScanQueue] Retry clone failed for %s: %s", repo.name, err[:200])
+                                raise
 
                         # Permanently fail ONLY repos that definitively don't exist
                         # or are genuinely inaccessible forever.
@@ -1306,8 +1334,8 @@ def github_connect(
         repo_name = rd["name"]
         existing = db.query(Repository).filter(Repository.name == repo_name).first()
         if existing:
-            # Update token if not set
-            if not existing.github_token:
+            # Refresh or update the stored PAT for this repo whenever a new token is provided.
+            if existing.github_token != body.github_token:
                 existing.github_token = body.github_token
                 db.commit()
             skipped.append(repo_name)
@@ -1613,6 +1641,13 @@ def run_exploit_analysis(
     # Convert to dict for the engine
     finding_dict = _finding_to_dict(finding)
 
+    # If the repository has a private GitHub PAT for cloning/fetching, also
+    # reuse it as the Haiku/VS Code token source for LLM access.
+    if finding.repo_id:
+        repo = db.query(Repository).filter(Repository.id == finding.repo_id).first()
+        if repo and repo.github_token:
+            finding_dict["_github_token"] = repo.github_token
+
     try:
         from core.exploitability_engine import analyze_exploitability, run_exploit_verification
 
@@ -1735,15 +1770,19 @@ async def deep_analyze_stream(
         else:
             github_repo_slug = m.group(1)
 
-    # Fetch stored GitHub PAT for this user (or the repo's access token)
+    # Fetch stored GitHub PAT for this user, repo access, or integration access.
     if github_repo_slug:
-        try:
-            from OWASPGuard.api.db import GitHubIntegration
-            gh_int = db.query(GitHubIntegration).first()
-            if gh_int and gh_int.access_token:
-                github_token_val = gh_int.access_token
-        except Exception:
-            pass
+        # Repo-level token is the highest priority for this repo scan.
+        if repo and repo.github_token:
+            github_token_val = repo.github_token
+        else:
+            try:
+                from OWASPGuard.api.db import GitHubIntegration
+                gh_int = db.query(GitHubIntegration).first()
+                if gh_int and gh_int.access_token:
+                    github_token_val = gh_int.access_token
+            except Exception:
+                pass
 
     # Inject into finding_dict so engine can use GitHub API
     if github_repo_slug:
@@ -2452,6 +2491,19 @@ def _persist_scan_findings(
             existing.ai_reasoning = f_data.get("ai_reasoning") or existing.ai_reasoning
             existing.severity = f_data.get("severity") or existing.severity
             existing.severity_score = f_data.get("severity_score") or existing.severity_score
+            # Refresh GNN score from verifier's Layer 2.5 result (gnn_tp_score)
+            _new_gnn = f_data.get("gnn_tp_score") or f_data.get("gnn_score")
+            if _new_gnn is not None:
+                existing.gnn_score = round(float(_new_gnn), 4)
+            # Persist new ensemble fields
+            if f_data.get("ai_evidence"):
+                existing.ai_evidence = f_data["ai_evidence"]
+            if f_data.get("ai_cot_answers"):
+                existing.ai_cot_answers = f_data["ai_cot_answers"]
+            if f_data.get("exposure_tier"):
+                existing.exposure_tier = f_data["exposure_tier"]
+            if f_data.get("cvss_score") is not None:
+                existing.cvss_score = float(f_data["cvss_score"])
             # Refresh context_window if the re-detected scan has the file available
             orig_fp = f_data.get("_orig_file_path") or f_data.get("file_path") or ""
             new_ctx = _capture_context(
@@ -2534,6 +2586,8 @@ def _persist_scan_findings(
                 cve_id=f_data.get("cve_id") or "",
                 severity=f_data.get("severity") or "MEDIUM",
                 severity_score=f_data.get("severity_score"),
+                cvss_score=float(f_data["cvss_score"]) if f_data.get("cvss_score") is not None else None,
+                exposure_tier=f_data.get("exposure_tier") or None,
                 status=VulnStatus.OPEN,
                 first_detected=now,
                 last_seen=now,
@@ -2543,6 +2597,8 @@ def _persist_scan_findings(
                 ai_verdict=f_data.get("ai_verdict"),
                 ai_confidence=f_data.get("ai_confidence"),
                 ai_reasoning=f_data.get("ai_reasoning"),
+                ai_evidence=f_data.get("ai_evidence") or None,
+                ai_cot_answers=f_data.get("ai_cot_answers") or None,
                 verification_status=f_data.get("verification_status") or "UNVERIFIED",
                 remediation=f_data.get("remediation") or f_data.get("recommendation") or "",
                 exploit_example=f_data.get("exploit_example") or "",
@@ -2949,6 +3005,30 @@ def ignore_vulnerability(
         except Exception as _fp_exc:
             log.warning("[FPFeedback] Non-fatal error recording feedback: %s", _fp_exc)
 
+    # GNN Label: record human-confirmed FP for retraining
+    try:
+        from api.db import GNNLabel as _GNNLabel
+        _lbl = 0 if cat == IgnoreCategory.FALSE_POSITIVE else 1
+        _gl = _GNNLabel(
+            finding_id=f.id,
+            label=_lbl,
+            source="human",
+            confidence=1.0,
+            notes=f"{cat.value}: {body.reason.strip()[:200]}",
+        )
+        db.add(_gl)
+        db.commit()
+        # Every 200 human labels -> schedule GNN retrain
+        _total_labels = db.query(_GNNLabel).count()
+        if _total_labels % 200 == 0:
+            try:
+                from core.gnn_trainer import schedule_retrain
+                schedule_retrain(reason=f"auto: {_total_labels} human labels")
+            except Exception:
+                pass
+    except Exception as _gnn_le:
+        log.debug("[GNNLabel] Non-fatal: %s", _gnn_le)
+
     return {
         "message": f"Vulnerability {vuln_id} ignored",
         "status": "IGNORED",
@@ -3010,19 +3090,24 @@ def bulk_ignore_vulnerabilities(
 # ═══════════════════════════════════════════════════════════════════════════
 
 # Import scorer from core
+# Import new 4-layer verification pipeline
 try:
     from OWASPGuard.core.ollama_verifier import (
         compute_confidence_score, AI_REVIEW_THRESHOLD,
-        _build_prompt, _call_ollama, _parse_json_response,
-        _heuristic_classify, _ensure_ollama_running, _is_obvious_false_positive,
+        prescreen, run_class_engine, trace_taint, combine_ensemble,
+        classify_findings_heuristic,
+        _build_cot_prompt, _call_ollama, parse_llm_response,
+        _ensure_ollama_running, Verdict, ClassEngineResult, TaintResult,
     )
     _SCORER_AVAILABLE = True
 except ImportError:
     try:
         from core.ollama_verifier import (
             compute_confidence_score, AI_REVIEW_THRESHOLD,
-            _build_prompt, _call_ollama, _parse_json_response,
-            _heuristic_classify, _ensure_ollama_running, _is_obvious_false_positive,
+            prescreen, run_class_engine, trace_taint, combine_ensemble,
+            classify_findings_heuristic,
+            _build_cot_prompt, _call_ollama, parse_llm_response,
+            _ensure_ollama_running, Verdict, ClassEngineResult, TaintResult,
         )
         _SCORER_AVAILABLE = True
     except ImportError:
@@ -3259,23 +3344,97 @@ def _run_ai_review_task(admin_id: int, mode: str = "full", threshold: float = No
                 return entry, "kept"
 
         def _ollama_verify_one(finding_id_fdict_score):
-            """Worker function: runs in thread pool. Returns (fid, verdict, conf, reasoning)."""
+            """Worker: runs the full 4-layer pipeline for one finding."""
             fid, fdict, pre_score = finding_id_fdict_score
             try:
-                prompt = _build_prompt(fdict)
-                raw    = _call_ollama("phi3:mini", prompt)
-                parsed = _parse_json_response(raw)
-                if not parsed or "verdict" not in parsed:
-                    parsed = _heuristic_classify(fdict) if _SCORER_AVAILABLE else {}
-            except Exception as e:
-                log.warning("[AIReview] Ollama failed for finding %s: %s", fid, e)
-                parsed = _heuristic_classify(fdict) if _SCORER_AVAILABLE else {}
-            return (
-                fid,
-                parsed.get("verdict", "UNCERTAIN"),
-                float(parsed.get("confidence", 0.50)),
-                (parsed.get("reasoning") or "")[:500],
-            )
+                # Layer 0 — Pre-screen
+                pre = prescreen(fdict)
+                if pre:
+                    return (
+                        fid,
+                        pre.verdict.value,
+                        pre.confidence,
+                        pre.reasoning,
+                        "PRESCREEN",
+                    )
+
+                # Layer 1 — Class Engine
+                code = (fdict.get('context_window') or fdict.get('line_content') or
+                        fdict.get('code_snippet') or '')
+                class_r = run_class_engine(fdict, code)
+
+                # Layer 2 — Taint Tracer
+                taint_r = trace_taint(code, fdict)
+
+                # Layer 3 — LLM (only if needed)
+                llm_r = None
+                needs_llm = (
+                    class_r.verdict.value == "UNCERTAIN" or
+                    class_r.confidence < 0.65 or
+                    (class_r.verdict.value == "FALSE_POSITIVE" and
+                     taint_r.has_user_source and taint_r.reaches_sink) or
+                    (class_r.verdict.value == "TRUE_POSITIVE" and not taint_r.has_user_source) or
+                    (fdict.get('severity') or '').upper() in ('CRITICAL', 'HIGH')
+                )
+                if needs_llm:
+                    prompt = _build_cot_prompt(fdict, class_r, taint_r)
+                    raw = _call_ollama("phi3:mini", prompt)
+                    if raw:
+                        llm_r = parse_llm_response(raw)
+
+                # Ensemble
+                ensemble = combine_ensemble(fdict, class_r, taint_r, llm_r)
+
+                # Auto-learn FP → feed into FP pattern engine
+                if (ensemble.verdict.value == "FALSE_POSITIVE" and
+                        ensemble.confidence >= 0.80 and _FP_ENGINE_AVAILABLE):
+                    try:
+                        from core.fp_feedback_engine import record_fp_feedback as _rfp
+                        from api.db import SessionLocal as _SL
+                        _db2 = _SL()
+                        try:
+                            _rfp(fdict, user_id=0,
+                                 reason=f"[AIReview-auto] {ensemble.reasoning[:200]}",
+                                 db=_db2)
+                            _db2.commit()
+                        except Exception:
+                            _db2.rollback()
+                        finally:
+                            _db2.close()
+                    except Exception as _le:
+                        log.debug("[AIReview] FP auto-learn failed: %s", _le)
+
+                # GNN Label: record AI ensemble verdict for retraining
+                try:
+                    from api.db import GNNLabel as _GNNLabel, SessionLocal as _SL3
+                    _db3 = _SL3()
+                    try:
+                        _gl = _GNNLabel(
+                            finding_id=fid,
+                            label=1 if ensemble.verdict.value == "TRUE_POSITIVE" else 0,
+                            source="ai_ensemble",
+                            confidence=ensemble.confidence,
+                            notes=ensemble.reasoning[:200],
+                        )
+                        _db3.add(_gl)
+                        _db3.commit()
+                    except Exception:
+                        _db3.rollback()
+                    finally:
+                        _db3.close()
+                except Exception as _gnn_le:
+                    log.debug("[GNNLabel] ai_ensemble non-fatal: %s", _gnn_le)
+
+                return (
+                    fid,
+                    ensemble.verdict.value,
+                    ensemble.confidence,
+                    ensemble.reasoning[:500],
+                    ensemble.verification_status,
+                )
+            except Exception as exc:
+                log.warning("[AIReview] 4-layer pipeline error for finding %s: %s", fid, exc)
+                return (fid, "UNCERTAIN", 0.45, f"Pipeline error: {exc}", "ERROR")
 
         # ── STAGE 1: Absolute-certainty fast-pass (lock files, hashes ONLY) ──
         # IMPORTANT: Only suppress findings we are 99%+ certain are FPs.
@@ -3399,13 +3558,16 @@ def _run_ai_review_task(admin_id: int, mode: str = "full", threshold: float = No
                             pre_score = item[2]
                             f = fid_to_finding[fid][0]
                             try:
-                                fid_r, verdict, confidence, reasoning = future.result()
+                                fid_r, verdict, confidence, reasoning, vstatus = future.result()
                             except Exception as fe:
                                 log.warning("[AIReview] Future failed for %s: %s", fid, fe)
-                                verdict, confidence, reasoning = "UNCERTAIN", 0.30, "Worker error."
+                                verdict, confidence, reasoning, vstatus = "UNCERTAIN", 0.30, "Worker error.", "ERROR"
 
                             entry, action = _apply_verdict_to_db(
                                 f, verdict, confidence, reasoning, pre_score, mode)
+                            # Store verification_status from pipeline layer
+                            if vstatus and vstatus not in ("ERROR",):
+                                f.verification_status = vstatus
                             recent_results.append(entry)
                             if action == "suppressed": suppressed += 1
                             elif action == "uncertain": uncertain += 1
@@ -3837,6 +3999,8 @@ def _finding_to_dict(f: Finding) -> dict:
         "cve_id": f.cve_id,
         "severity": f.severity,
         "severity_score": f.severity_score,
+        "cvss_score": f.cvss_score,
+        "exposure_tier": f.exposure_tier,
         "status": f.status.value if f.status else "OPEN",
         "first_detected": f.first_detected.isoformat() if f.first_detected else None,
         "last_seen": f.last_seen.isoformat() if f.last_seen else None,
@@ -3845,8 +4009,10 @@ def _finding_to_dict(f: Finding) -> dict:
         "ml_confidence": f.ml_confidence,
         "ai_verdict": f.ai_verdict,
         "ai_confidence": f.ai_confidence,
-        "gnn_score":      f.gnn_score,
+        "gnn_score": f.gnn_score,
         "ai_reasoning": f.ai_reasoning,
+        "ai_evidence": f.ai_evidence or [],
+        "ai_cot_answers": f.ai_cot_answers or {},
         "verification_status": f.verification_status or "UNVERIFIED",
         "remediation": f.remediation,
         "exploit_example": f.exploit_example,
@@ -4039,6 +4205,88 @@ async def generate_pdf_report(request: PdfReportRequest, background_tasks: Backg
         return FileResponse(path=pdf_path, media_type="application/pdf", filename=Path(pdf_path).name)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"PDF generation failed: {exc}")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SARIF 2.1.0 Export  (GitHub Code Scanning / Azure DevOps / GitLab SAST)
+# ──────────────────────────────────────────────────────────────────────────────
+@app.get("/api/report/sarif")
+async def export_sarif(
+    scan_id:    Optional[int] = None,
+    repo_id:    Optional[int] = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Export findings as SARIF 2.1.0.
+
+    Query params (at least one required):
+        scan_id  — export findings from a specific scan
+        repo_id  — export all open findings for a repository
+
+    Returns: application/sarif+json
+    """
+    from reporting.sarif_report import generate_sarif
+
+    if not scan_id and not repo_id:
+        raise HTTPException(status_code=400, detail="Provide scan_id or repo_id")
+
+    q = db.query(Finding)
+    if scan_id:
+        scan = db.query(Scan).filter(Scan.id == scan_id).first()
+        if not scan:
+            raise HTTPException(status_code=404, detail="Scan not found")
+        q = q.join(scan_findings, Finding.id == scan_findings.c.finding_id) \
+             .filter(scan_findings.c.scan_id == scan_id)
+    elif repo_id:
+        repo = db.query(Repository).filter(Repository.id == repo_id).first()
+        if not repo:
+            raise HTTPException(status_code=404, detail="Repository not found")
+        q = q.join(scan_findings, Finding.id == scan_findings.c.finding_id) \
+             .join(Scan, Scan.id == scan_findings.c.scan_id) \
+             .filter(Scan.repository_id == repo_id)
+
+    rows = q.all()
+    findings_dicts = [
+        {
+            "rule_id":          r.rule_id,
+            "vuln_type":        r.vuln_type,
+            "severity":         r.severity,
+            "owasp_category":   r.owasp_category,
+            "description":      r.description,
+            "file_path":        r.file_path,
+            "line_number":      r.line_number,
+            "line_content":     r.line_content,
+            "remediation":      r.remediation,
+            "recommendation":   r.recommendation,
+            "severity_score":   r.severity_score,
+            "ai_verdict":       r.ai_verdict,
+            "ai_confidence":    r.ai_confidence,
+            "ai_reasoning":     r.ai_reasoning,
+            "gnn_score":        r.gnn_score,
+            "cve_id":           r.cve_id,
+            "package":          r.package,
+            "scan_type":        r.scan_type,
+            "suppressed":       r.status.value == "IGNORED" if r.status else False,
+        }
+        for r in rows
+    ]
+
+    repo_url = ""
+    if repo_id:
+        _repo = db.query(Repository).filter(Repository.id == repo_id).first()
+        if _repo:
+            repo_url = _repo.url or ""
+
+    sarif_doc = generate_sarif(findings_dicts, repo_url=repo_url)
+
+    from fastapi.responses import Response
+    return Response(
+        content=json.dumps(sarif_doc, indent=2, ensure_ascii=False),
+        media_type="application/sarif+json",
+        headers={
+            "Content-Disposition": f"attachment; filename=owaspguard-scan{scan_id or repo_id}.sarif"
+        },
+    )
 
 
 # ============================= STATIC FILES ================================

@@ -26,6 +26,7 @@ from __future__ import annotations
 import ast
 import json
 import logging
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -168,6 +169,153 @@ def _call_ollama_sync(prompt: str, model: str = "phi3:mini") -> str:
     return "".join(collected)
 
 
+def _get_haiku_token(finding: Optional[dict] = None) -> Optional[str]:
+    """Retrieve a remote token for Haiku: env vars first, then finding metadata."""
+    token = os.environ.get("VSCODE_HAIKU_TOKEN") or os.environ.get("HAIKU_API_TOKEN")
+    if token:
+        return token
+    if finding:
+        return finding.get("_github_token") or finding.get("github_token")
+    return None
+
+
+def _haiku_available(finding: Optional[dict] = None) -> bool:
+    """Return True if Haiku can be used."""
+    return bool(_get_haiku_token(finding))
+
+
+def _normalize_haiku_stream_line(line: str) -> str:
+    """Normalize Haiku streaming output lines to raw text."""
+    text = line.strip()
+    if not text:
+        return ""
+    if text.startswith("data:"):
+        payload = text[5:].strip()
+        if payload in ("[DONE]", ""):
+            return ""
+        try:
+            parsed = json.loads(payload)
+            if isinstance(parsed, dict):
+                # Haiku streaming may contain delta/message chunks
+                if parsed.get("choices"):
+                    choice = parsed["choices"][0]
+                    delta = choice.get("delta") or {}
+                    if isinstance(delta, dict) and delta.get("content"):
+                        return delta["content"]
+                    message = choice.get("message") or {}
+                    if isinstance(message, dict) and message.get("content"):
+                        return message["content"]
+                if parsed.get("output") and isinstance(parsed["output"], str):
+                    return parsed["output"]
+        except Exception:
+            return payload
+    return text
+
+
+def _call_haiku_stream(prompt: str, model: str = "haiku-4.5", finding: Optional[dict] = None) -> Iterator[str]:
+    """Stream tokens from Haiku via VS Code/GitHub token."""
+    try:
+        token = _get_haiku_token(finding)
+        if not token:
+            return
+
+        api_url = os.environ.get("HAIKU_API_URL", "https://api.haiku.ai/v1/chat/completions")
+        payload = json.dumps({
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.05,
+            "max_tokens": 1200,
+            "top_p": 1.0,
+            "stream": True,
+        }).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "X-VS-Code-Token": token,
+            "Content-Type": "application/json",
+            "User-Agent": "OWASPGuard/Haiku-4.5",
+        }
+
+        import urllib.request as _request
+        with _request.urlopen(_request.Request(api_url, data=payload, headers=headers), timeout=30) as resp:
+            for line in resp:
+                content = _normalize_haiku_stream_line(line.decode("utf-8", errors="ignore"))
+                if content:
+                    yield content
+    except Exception as exc:
+        log.debug("[DeepCtx] Haiku stream failed: %s", exc)
+        return
+
+
+def _call_haiku_sync_direct(prompt: str, model: str = "haiku-4.5", finding: Optional[dict] = None) -> str:
+    """Call Haiku synchronously in non-stream mode."""
+    try:
+        token = _get_haiku_token(finding)
+        if not token:
+            return ""
+
+        api_url = os.environ.get("HAIKU_API_URL", "https://api.haiku.ai/v1/chat/completions")
+        payload = json.dumps({
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.05,
+            "max_tokens": 1200,
+            "top_p": 1.0,
+        }).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "X-VS-Code-Token": token,
+            "Content-Type": "application/json",
+            "User-Agent": "OWASPGuard/Haiku-4.5",
+        }
+
+        import urllib.request as _request
+        with _request.urlopen(_request.Request(api_url, data=payload, headers=headers), timeout=30) as resp:
+            body = resp.read().decode("utf-8", errors="ignore")
+            if not body:
+                return ""
+            try:
+                data = json.loads(body)
+                if isinstance(data, dict):
+                    if "choices" in data and data["choices"]:
+                        choice = data["choices"][0]
+                        message = choice.get("message") or {}
+                        if isinstance(message, dict):
+                            return message.get("content", "") or ""
+                    if "output" in data and isinstance(data["output"], str):
+                        return data["output"]
+            except Exception:
+                return body
+    except Exception as exc:
+        log.debug("[DeepCtx] Haiku sync failed: %s", exc)
+    return ""
+
+
+def _call_haiku_sync(prompt: str, model: str = "haiku-4.5", finding: Optional[dict] = None) -> str:
+    collected = []
+    for chunk in _call_haiku_stream(prompt, model, finding):
+        collected.append(chunk)
+    raw = "".join(collected)
+    if not raw:
+        raw = _call_haiku_sync_direct(prompt, model, finding)
+    return raw
+
+
+def _llm_available(finding: Optional[dict] = None) -> bool:
+    return _haiku_available(finding) or _ollama_available()
+
+
+def _call_llm_sync(prompt: str, finding: Optional[dict] = None) -> str:
+    if _haiku_available(finding):
+        raw = _call_haiku_sync(prompt, "haiku-4.5", finding)
+        if raw and raw.strip():
+            return raw
+        if _ollama_available():
+            log.warning("[DeepCtx] Haiku available but returned no output; falling back to Ollama")
+            return _call_ollama_sync(prompt)
+        return raw
+    return _call_ollama_sync(prompt)
+
+
 def _parse_ollama_json(text: str) -> dict:
     """Try to extract a JSON dict from LLM output."""
     if not text:
@@ -304,11 +452,12 @@ class DeepContextEngine:
 
         # ── Final Ollama verdict ──────────────────────────────────────────────
         ctx_chars = sum(len(b) for b in self._context_blocks)
+        model_label = "haiku-4.5" if _haiku_available(finding) else "phi3:mini"
         yield self._step("thinking",
                          "🧠 Sending to AI for final verdict",
                          f"Traversed {self._files_explored} file(s) and {self._searches_done} search(es). "
                          f"Accumulated {ctx_chars:,} chars of context. "
-                         "Querying phi3:mini for exploitability assessment…")
+                         f"Querying {model_label} for exploitability assessment…")
 
         verdict = self._build_verdict_with_ollama(finding)
         yield self._step("verdict",
@@ -549,9 +698,9 @@ class DeepContextEngine:
                 finding)
 
         # ── Attempt Ollama ────────────────────────────────────────────────────
-        if _ollama_available():
+        if _llm_available(finding):
             prompt = self._build_verdict_prompt(finding, combined_context)
-            raw    = _call_ollama_sync(prompt)
+            raw    = _call_llm_sync(prompt, finding)
             parsed = _parse_ollama_json(raw)
 
             if parsed and "verdict" in parsed:
@@ -597,12 +746,19 @@ class DeepContextEngine:
                 "Manual review recommended — likely exploitable if inputs reach this code.",
                 finding)
 
+        haiku_ready = _haiku_available(finding)
+        suggestion = (
+            "Haiku token is configured, but the remote call did not return a valid verdict. "
+            "Check your token or network if this persists."
+            if haiku_ready else
+            "Start Ollama phi3:mini or configure Haiku via VSCODE_HAIKU_TOKEN / HAIKU_API_TOKEN."
+        )
         return self._static_verdict("UNCERTAIN", 0.45,
             f"Heuristic analysis on stored snippet and metadata for `{vuln_type}`. "
             f"{'Source file inaccessible (remote scan). ' if not self._files_explored else ''}"
             f"Explored {self._files_explored} file(s), {self._searches_done} search(es). "
             "No clear danger or mitigation patterns found in available context. "
-            "Start Ollama (phi3:mini) for AI-powered deep analysis.",
+            f"{suggestion}",
             finding)
 
 

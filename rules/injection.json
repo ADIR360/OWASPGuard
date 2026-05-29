@@ -2,47 +2,121 @@
   {
     "id": "A03-SQLI-001",
     "language": "python",
-    "pattern": "execute\\(.*\\+.*\\)|execute\\(.*%s.*\\)",
+    "pattern": "execute\\s*\\(\\s*[\"'].*[\"']\\s*[+%]|execute\\s*\\(\\s*f[\"']|execute\\s*\\(.*\\.format\\s*\\(",
     "severity": "HIGH",
+    "confidence_weight": 0.90,
     "owasp": "A03",
-    "description": "SQL Injection vulnerability: String concatenation or format string in SQL execution",
+    "description": "SQL Injection: String concatenation, f-string, or .format() in SQL execute()",
     "recommendation": "Use parameterized queries: cursor.execute('SELECT * FROM users WHERE id = %s', [user_id])"
   },
   {
     "id": "A03-SQLI-002",
     "language": "python",
-    "pattern": "query\\(.*\\+.*\\)|query\\(.*%s.*\\)",
+    "pattern": "\\btext\\s*\\(\\s*[\"'].*[\"']\\s*[+%]|\\btext\\s*\\(\\s*f[\"']|raw\\s*\\(.*[+%]|\\bfilter\\s*\\(.*[+%]",
     "severity": "HIGH",
+    "confidence_weight": 0.85,
     "owasp": "A03",
-    "description": "SQL Injection: Unsafe query construction",
-    "recommendation": "Use parameterized queries or ORM methods"
+    "description": "SQL Injection: SQLAlchemy text()/raw()/filter() with string concatenation or f-string",
+    "recommendation": "Use bound parameters: db.execute(text('SELECT * FROM t WHERE id=:id'), {'id': user_id})"
+  },
+  {
+    "id": "A03-SQLI-003",
+    "language": "python",
+    "pattern": "query\\s*\\(\\s*[\"'].*[+%]|query\\s*\\(\\s*f[\"']|\\.raw\\s*\\(\\s*f[\"']|\\.raw\\s*\\(.*[+%]",
+    "severity": "HIGH",
+    "confidence_weight": 0.85,
+    "owasp": "A03",
+    "description": "SQL Injection: Unsafe query() call with dynamic string",
+    "recommendation": "Use ORM filter methods with bound parameters instead of raw string queries"
   },
   {
     "id": "A03-CMD-001",
     "language": "python",
-    "pattern": "os\\.system\\(.*\\+.*\\)|subprocess\\.call\\(.*\\+.*\\)",
+    "pattern": "os\\.system\\s*\\(\\s*[f\"']|os\\.system\\s*\\(.*[+%]|subprocess\\.(call|run|Popen)\\s*\\(.*shell\\s*=\\s*True",
     "severity": "CRITICAL",
+    "confidence_weight": 0.92,
     "owasp": "A03",
-    "description": "Command Injection: User input in system command execution",
-    "recommendation": "Use subprocess with argument list, not shell=True with string concatenation"
+    "description": "Command Injection: User input in shell command (os.system or subprocess with shell=True)",
+    "recommendation": "Use subprocess.run(['cmd', arg], shell=False) with a list of arguments, never shell=True with user input"
+  },
+  {
+    "id": "A03-CMD-002",
+    "language": "python",
+    "pattern": "subprocess\\.(call|run|Popen)\\s*\\(\\s*[f\"']|subprocess\\.(call|run|Popen)\\s*\\(.*[+%].*shell",
+    "severity": "CRITICAL",
+    "confidence_weight": 0.88,
+    "owasp": "A03",
+    "description": "Command Injection: Subprocess call with dynamic string argument",
+    "recommendation": "Pass a list of arguments to subprocess: subprocess.run([cmd, arg1, arg2], shell=False)"
+  },
+  {
+    "id": "A03-CMD-003",
+    "language": "python",
+    "pattern": "\\beval\\s*\\(.*request\\.|\\beval\\s*\\(.*input\\s*\\(|\\bexec\\s*\\(.*request\\.|\\bexec\\s*\\(.*input\\s*\\(",
+    "severity": "CRITICAL",
+    "confidence_weight": 0.95,
+    "owasp": "A03",
+    "description": "Code Injection: eval()/exec() with user-controlled input",
+    "recommendation": "Never pass user input to eval() or exec(). Use ast.literal_eval() for safe literal parsing."
+  },
+  {
+    "id": "A03-PATH-001",
+    "language": "python",
+    "pattern": "open\\s*\\(.*request\\.|open\\s*\\(.*\\+|os\\.path\\.join\\s*\\(.*request\\.|send_file\\s*\\(.*request\\.",
+    "severity": "HIGH",
+    "confidence_weight": 0.85,
+    "owasp": "A03",
+    "description": "Path Traversal: User-controlled path used in file open/send_file",
+    "recommendation": "Validate and sanitize file paths. Use os.path.realpath() and check the result is within allowed directory."
+  },
+  {
+    "id": "A03-PATH-002",
+    "language": "python",
+    "pattern": "open\\s*\\(\\s*f[\"'].*\\{.*request\\.|open\\s*\\(\\s*f[\"'].*\\{.*args|open\\s*\\(\\s*f[\"'].*\\{.*params",
+    "severity": "HIGH",
+    "confidence_weight": 0.88,
+    "owasp": "A03",
+    "description": "Path Traversal: f-string with request parameter used as file path",
+    "recommendation": "Sanitize filenames with werkzeug.utils.secure_filename() and restrict to a safe base directory."
   },
   {
     "id": "A03-XSS-001",
     "language": "javascript",
-    "pattern": "innerHTML\\s*=\\s*.*req\\.|innerHTML\\s*=\\s*.*req\\[",
+    "pattern": "innerHTML\\s*=\\s*.*req\\.|innerHTML\\s*=\\s*.*req\\[|innerHTML\\s*\\+=.*req\\.",
     "severity": "HIGH",
+    "confidence_weight": 0.90,
     "owasp": "A03",
-    "description": "XSS vulnerability: User input assigned to innerHTML",
-    "recommendation": "Use textContent or sanitize input before assigning to innerHTML"
+    "description": "XSS: User input assigned to innerHTML",
+    "recommendation": "Use textContent instead of innerHTML, or sanitize with DOMPurify before assignment."
   },
   {
     "id": "A03-EVAL-001",
     "language": "javascript",
-    "pattern": "eval\\(.*req\\.|eval\\(.*req\\[",
+    "pattern": "eval\\(.*req\\.|eval\\(.*req\\[|eval\\(.*params\\.|new Function\\(.*req\\.",
     "severity": "CRITICAL",
+    "confidence_weight": 0.95,
     "owasp": "A03",
-    "description": "Code Injection: eval() with user input",
-    "recommendation": "Avoid eval(). Use JSON.parse() or other safe alternatives"
+    "description": "Code Injection: eval() or new Function() with user input",
+    "recommendation": "Never use eval() with user input. Use JSON.parse() for data parsing."
+  },
+  {
+    "id": "A03-SSTI-001",
+    "language": "python",
+    "pattern": "render_template_string\\s*\\(.*request\\.|render_template_string\\s*\\(.*[+%f]|Jinja2.*Environment.*from_string",
+    "severity": "CRITICAL",
+    "confidence_weight": 0.93,
+    "owasp": "A03",
+    "description": "Server-Side Template Injection (SSTI): User input passed directly to render_template_string()",
+    "recommendation": "Never pass user-controlled strings to render_template_string(). Use render_template() with static template files."
+  },
+  {
+    "id": "A03-DESER-001",
+    "language": "python",
+    "pattern": "pickle\\.loads\\s*\\(.*request\\.|pickle\\.load\\s*\\(.*request\\.|yaml\\.load\\s*\\(.*Loader\\s*=\\s*None|yaml\\.load\\s*\\([^)]*\\)(?!.*SafeLoader)",
+    "severity": "CRITICAL",
+    "confidence_weight": 0.90,
+    "owasp": "A03",
+    "description": "Insecure Deserialization: pickle/yaml.load with user input or without SafeLoader",
+    "recommendation": "For YAML use yaml.safe_load(). Never deserialize pickle data from untrusted sources."
   }
 ]
-

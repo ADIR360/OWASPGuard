@@ -226,6 +226,41 @@ function IntegrationsTab({ authToken }) {
               )}
             </div>
 
+            <div className="integration-token-refresh">
+              <h3 className="integration-step-title">Refresh GitHub PAT</h3>
+              <p className="integration-step-desc">
+                Paste a new GitHub Personal Access Token to update access for your existing connected repositories.
+                This also enables Haiku token reuse for exploit analysis.
+              </p>
+              <div className="integration-pat-row">
+                <input
+                  id="github-pat-input"
+                  type={patVisible ? 'text' : 'password'}
+                  className={`integration-input ${connectErr ? 'has-error' : ''}`}
+                  placeholder="ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                  value={pat}
+                  onChange={e => { setPat(e.target.value); setConnectErr(null) }}
+                  onKeyDown={e => e.key === 'Enter' && !connecting && pat.trim() && handleConnect()}
+                  autoComplete="off"
+                />
+                <button
+                  className="pat-toggle-btn"
+                  onClick={() => setPatVisible(v => !v)}
+                  title={patVisible ? 'Hide token' : 'Show token'}
+                >
+                  {patVisible ? '🙈' : '👁️'}
+                </button>
+              </div>
+              {connectErr && <div className="integration-error-msg">⚠️ {connectErr}</div>}
+              <button
+                className="integration-connect-btn"
+                onClick={handleConnect}
+                disabled={connecting || !pat.trim()}
+              >
+                {connecting ? 'Updating token…' : 'Update GitHub PAT'}
+              </button>
+            </div>
+
             {/* Disconnect */}
             {!disconnectConfirm ? (
               <button

@@ -221,6 +221,8 @@ class Finding(Base):
     cve_id            = Column(String, nullable=True)
     severity          = Column(String, default="MEDIUM")
     severity_score    = Column(Float, nullable=True)
+    cvss_score        = Column(Float, nullable=True)   # CVSS v3.1 base score (0.0–10.0)
+    exposure_tier     = Column(String, nullable=True)  # INTERNET | INTERNAL | CLI | UNKNOWN
 
     # Lifecycle
     status            = Column(SAEnum(VulnStatus), default=VulnStatus.OPEN)
@@ -234,6 +236,8 @@ class Finding(Base):
     ai_verdict        = Column(String, nullable=True)
     ai_confidence     = Column(Float, nullable=True)
     ai_reasoning      = Column(Text, nullable=True)
+    ai_evidence       = Column(JSON, nullable=True)    # list[str] — ensemble evidence bullets
+    ai_cot_answers    = Column(JSON, nullable=True)    # LLM chain-of-thought sub-answers dict
     gnn_score         = Column(Float, nullable=True)   # GNN TP probability 0-1 (higher = more likely real vuln)
     verification_status = Column(String, default="UNVERIFIED", nullable=True)  # AI_VERIFIED | HEURISTIC | UNVERIFIED
 
@@ -359,3 +363,39 @@ class ScanQueueEntry(Base):
     scan_id          = Column(Integer, ForeignKey("scans.id", ondelete="SET NULL"), nullable=True)
     triggered_by     = Column(String, default="scheduler")  # "scheduler" | "user"
     repository       = relationship("Repository", foreign_keys=[repo_id])
+
+
+# ---------------------------------------------------------------------------
+# GNN Label — per-finding TP/FP ground truth for retraining feedback loop
+# ---------------------------------------------------------------------------
+class GNNLabel(Base):
+    """Records a confirmed verdict for one finding.
+
+    Populated by:
+      • Human confirmation / dismissal in the UI  (source="human")
+      • AI ensemble high-confidence verdict        (source="ai_ensemble")
+      • Auto-triage suppression                    (source="auto_triage")
+
+    The GNN trainer reads this table to build its training dataset, so every
+    human or AI confirmation directly improves future GNN accuracy.
+    """
+    __tablename__ = "gnn_labels"
+
+    id           = Column(Integer, primary_key=True, index=True)
+    finding_id   = Column(
+        Integer,
+        ForeignKey("findings.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    label        = Column(Integer, nullable=False)          # 1 = TRUE_POSITIVE, 0 = FALSE_POSITIVE
+    source       = Column(String(32), default="human")      # "human" | "ai_ensemble" | "auto_triage"
+    confidence   = Column(Float, nullable=True)             # verdict confidence 0.0-1.0
+    recorded_at  = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        index=True,
+    )
+    notes        = Column(Text, nullable=True)              # optional audit note
+
+    finding      = relationship("Finding", foreign_keys=[finding_id])

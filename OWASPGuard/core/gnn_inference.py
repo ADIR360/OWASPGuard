@@ -171,21 +171,33 @@ class GNNInferenceEngine:
                     self._mtime = mtime
                     return
 
+                # Auto-detect architecture from state_dict keys
+                sd = data["model_state_dict"]
                 hidden = int(data.get("hidden_dim") or 64)
-                model  = self._build_model(hidden)
-                model.load_state_dict(data["model_state_dict"])
+                # Count conv layers (conv1, conv2, conv3, ...)
+                n_convs = sum(1 for k in sd if k.startswith("conv") and k.endswith(".bias"))
+                # Read actual linear layer output dims from state_dict
+                lin1_out = sd["lin1.weight"].shape[0] if "lin1.weight" in sd else hidden // 2
+                model  = self._build_model(hidden, n_convs=n_convs, lin1_out=lin1_out)
+                model.load_state_dict(sd)
                 model.eval()
 
                 self._model  = model
                 self._hidden = hidden
                 self._f1     = f1
                 self._mtime  = mtime
-                log.info("[GNNInfer] ✓ Model loaded (val_f1=%.4f, hidden=%d)", f1, hidden)
+                log.info("[GNNInfer] ✓ Model loaded (val_f1=%.4f, hidden=%d, n_convs=%d, lin1_out=%d)",
+                         f1, hidden, n_convs, lin1_out)
             except Exception as exc:
                 log.warning("[GNNInfer] Checkpoint load failed: %s", exc)
 
-    def _build_model(self, hidden: int):
-        """Rebuild the exact GCN architecture used by gnn_trainer.py."""
+    def _build_model(self, hidden: int, n_convs: int = 3, lin1_out: int = 16):
+        """
+        Rebuild the GCN architecture dynamically from checkpoint metadata.
+        Defaults match the production checkpoint:
+          conv1(10→hidden), conv2(hidden→hidden), conv3(hidden→hidden//2),
+          lin1(hidden//2→lin1_out), lin2(lin1_out→1)
+        """
         import torch
         import torch.nn as nn
         try:
@@ -193,21 +205,27 @@ class GNNInferenceEngine:
         except ImportError as e:
             raise ImportError("torch_geometric required for GNN inference") from e
 
-        feat_dim = self._feat_dim
+        feat_dim  = self._feat_dim
+        half      = hidden // 2
 
         class _GCN(nn.Module):
             def __init__(self):
                 super().__init__()
                 self.conv1 = GCNConv(feat_dim, hidden)
                 self.conv2 = GCNConv(hidden,   hidden)
-                self.lin1  = nn.Linear(hidden, hidden // 2)
-                self.lin2  = nn.Linear(hidden // 2, 1)
+                # 3rd conv only when n_convs >= 3
+                self.conv3 = GCNConv(hidden, half) if n_convs >= 3 else None
+                pool_dim   = half if n_convs >= 3 else hidden
+                self.lin1  = nn.Linear(pool_dim, lin1_out)
+                self.lin2  = nn.Linear(lin1_out, 1)
                 self.relu  = nn.ReLU()
                 self.drop  = nn.Dropout(0.3)
 
             def forward(self, x, edge_index, batch):
                 x = self.relu(self.conv1(x, edge_index))
                 x = self.relu(self.conv2(x, edge_index))
+                if self.conv3 is not None:
+                    x = self.relu(self.conv3(x, edge_index))
                 x = global_mean_pool(x, batch)
                 x = self.drop(self.relu(self.lin1(x)))
                 return self.lin2(x).squeeze(-1)

@@ -135,6 +135,15 @@ def main():
     os.chdir(ROOT)
     port = int(os.environ.get("OWASPGUARD_PORT", DEFAULT_PORT))
 
+    # ── Enable GNN structural taint analysis (Phase 7) ──────────────────────
+    # Set to "false" here to disable if GNN checkpoint is not yet trained.
+    os.environ.setdefault("OWASPGUARD_GNN_ENABLED", "true")
+    # FP suppression threshold: findings with GNN score ≤ 0.30 → IGNORED
+    os.environ.setdefault("GNN_FP_THRESHOLD", "0.30")
+    # Minimum F1 a retrained model must achieve before it replaces the current one
+    os.environ.setdefault("GNN_MIN_F1_TO_USE", "0.70")
+    # ────────────────────────────────────────────────────────────────────────
+
     log("OWASPGuard - single command launcher")
 
     if not kill_port(port):

@@ -83,6 +83,7 @@ if str(project_root) not in sys.path:
 try:
     from scanners.sast.python_scanner import PythonScanner
     from scanners.sast.js_scanner import JavaScriptScanner
+    from scanners.sast.java_scanner import JavaScanner
     from scanners.comprehensive_scanner import ComprehensiveScanner
     from scanners.sca.dependency_parser import DependencyParser
     from scanners.sca.cve_matcher import CVEMatcher
@@ -100,6 +101,7 @@ except ImportError as e:
     print(f"[!] Warning: Could not import scanners: {e}")
     PythonScanner = None
     JavaScriptScanner = None
+    JavaScanner = None
     ComprehensiveScanner = None
     DependencyParser = None
     CVEMatcher = None
@@ -115,6 +117,15 @@ except ImportError as e:
     DataIntegrityScanner = None
     LoggingFailuresScanner = None
     SSRFScanner = None
+
+# ── jinject: AST taint-tracking injection scanner (primary SAST layer) ────────
+try:
+    from core.jinject_scanner import OWASPGuardJinjectScanner
+    JINJECT_AVAILABLE = True
+except ImportError as e:
+    print(f"[!] Warning: jinject_scanner not available: {e}")
+    OWASPGuardJinjectScanner = None
+    JINJECT_AVAILABLE = False
 
 
 class ScanOrchestrator:
@@ -146,12 +157,29 @@ class ScanOrchestrator:
             self.python_scanner = PythonScanner(self.rule_engine) if 'python' in self.languages else None
         else:
             self.python_scanner = None
-        
+
         if JavaScriptScanner:
             self.js_scanner = JavaScriptScanner(self.rule_engine) if 'javascript' in self.languages else None
         else:
             self.js_scanner = None
-        
+
+        # Java scanner (covers Spring Boot, Jakarta EE, Android)
+        if JavaScanner:
+            self.java_scanner = JavaScanner() if 'java' in self.languages else None
+        else:
+            self.java_scanner = None
+
+        # ── jinject: PRIMARY injection/taint scanner ─────────────────────────
+        if JINJECT_AVAILABLE and OWASPGuardJinjectScanner:
+            try:
+                self.jinject_scanner = OWASPGuardJinjectScanner()
+                print("[*] jinject AST taint scanner: ACTIVE")
+            except Exception as e:
+                print(f"[!] jinject init failed: {e}")
+                self.jinject_scanner = None
+        else:
+            self.jinject_scanner = None
+
         # Comprehensive scanner for maximum coverage
         if ComprehensiveScanner:
             try:
@@ -353,16 +381,28 @@ class ScanOrchestrator:
         def scan_single_file(file_path: Path) -> List[Dict]:
             """Scan a single file with all available scanners"""
             findings = []
-            
-            # Comprehensive scanner (primary)
+
+            # ── Layer 0: jinject AST taint scanner (PRIMARY — runs first) ────
+            # Covers: SQLi, CMDi, CodeInjection, PathTraversal, SSTI, Deser,
+            #         SSRF, OpenRedirect, LDAP, XXE, NoSQL, XSS, HeaderInject
+            if self.jinject_scanner and file_path.suffix.lower() in {
+                '.py', '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'
+            }:
+                try:
+                    ji_findings = self.jinject_scanner.scan_file(file_path)
+                    findings.extend(ji_findings)
+                except Exception as e:
+                    print(f"[!] jinject error on {file_path.name}: {e}")
+
+            # ── Layer 1: Comprehensive scanner (secondary) ────────────────────
             if self.comprehensive_scanner and file_path.suffix in ['.py', '.js', '.jsx', '.ts', '.tsx']:
                 try:
                     file_findings = self.comprehensive_scanner.scan_file(file_path)
                     findings.extend(file_findings)
                 except Exception as e:
                     print(f"[!] ComprehensiveScanner error on {file_path.name}: {e}")
-            
-            # Language-specific scanners (fallback)
+
+            # ── Layer 2: Language-specific scanners (tertiary) ────────────────
             if file_path.suffix == '.py' and self.python_scanner:
                 try:
                     file_findings = self.python_scanner.scan_file(file_path)
@@ -375,7 +415,13 @@ class ScanOrchestrator:
                     findings.extend(file_findings)
                 except Exception as e:
                     print(f"[!] JSScanner error on {file_path.name}: {e}")
-            
+            elif file_path.suffix == '.java' and self.java_scanner:
+                try:
+                    file_findings = self.java_scanner.scan_file(file_path)
+                    findings.extend(file_findings)
+                except Exception as e:
+                    print(f"[!] JavaScanner error on {file_path.name}: {e}")
+
             # Taint analysis for Python files
             if TAINT_AVAILABLE and run_taint_analysis and file_path.suffix == '.py':
                 try:
@@ -418,23 +464,31 @@ class ScanOrchestrator:
                         except Exception as e:
                             print(f"[!] OWASP {category} scanner error on {file_path.name}: {e}")
 
-            # ML-based scoring — uses ±25-line context window
-            if self.ml_classifier and findings:
-                try:
-                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as _f:
-                        file_lines = _f.readlines()
-                except Exception:
-                    file_lines = []
+            # Context window extraction — ±60 lines gives the taint tracer
+            # enough room to see user-input sources (e.g. request.args.get()
+            # at the top of a route handler) even for large functions.
+            _CONTEXT_RADIUS = 60
+            try:
+                with open(file_path, 'r', encoding='utf-8', errors='ignore') as _cf:
+                    file_lines = _cf.readlines()
+            except Exception:
+                file_lines = []
 
-                for finding in findings:
+            for finding in findings:
+                # Always attach a context_window to every finding
+                if not finding.get('context_window'):
                     line_num = finding.get('line_number', 0)
                     if line_num and file_lines:
-                        start = max(0, line_num - 26)
-                        end   = min(len(file_lines), line_num + 25)
-                        code_snippet = ''.join(file_lines[start:end])
-                    else:
-                        code_snippet = finding.get('line_content', '')
+                        start = max(0, line_num - _CONTEXT_RADIUS - 1)
+                        end   = min(len(file_lines), line_num + _CONTEXT_RADIUS)
+                        finding['context_window'] = ''.join(file_lines[start:end])
+                    elif finding.get('line_content'):
+                        finding['context_window'] = finding['line_content']
 
+            # ML-based scoring — uses the same context window
+            if self.ml_classifier and findings:
+                for finding in findings:
+                    code_snippet = finding.get('context_window', '')
                     if not code_snippet.strip():
                         continue
                     try:
@@ -446,8 +500,6 @@ class ScanOrchestrator:
                             },
                         )
                         finding['ml_confidence'] = round(float(confidence), 4)
-                        # Attach the 25-line context window to the finding for AI use
-                        finding['context_window'] = code_snippet
                     except Exception:
                         continue
 
@@ -466,40 +518,62 @@ class ScanOrchestrator:
         if not self.dependency_parser or not self.cve_matcher:
             print("[!] SCA scanner not available")
             return
-        
+
+        import time as _time
+        SCA_PHASE_TIMEOUT = 180  # 3-minute hard ceiling for the entire SCA phase
+
         project_path = Path(self.project_path)
         print(f"[*] Scanning dependencies in {project_path}")
-        
-        # Check for dependency files (also search subdirectories)
+
+        # Directories that are never user-written source and can contain
+        # thousands of nested package.json / requirements.txt files.
+        _SKIP_DIRS = {
+            'node_modules', '.git', '__pycache__', '.venv', 'venv',
+            'dist', 'build', '.tox', '.eggs', 'site-packages',
+            '.mypy_cache', '.pytest_cache',
+        }
+
         dep_files = []
-        for pattern in ['requirements.txt', 'package.json', 'pom.xml', 'Pipfile', 'poetry.lock', 'yarn.lock']:
+        for pattern in ['requirements.txt', 'package.json', 'pom.xml',
+                         'Pipfile', 'poetry.lock', 'yarn.lock']:
             for dep_path in project_path.rglob(pattern):
+                # Skip files whose path passes through an excluded directory
+                if any(part in _SKIP_DIRS for part in dep_path.parts):
+                    continue
                 dep_files.append(dep_path)
-        
+
         if not dep_files:
-            print("[!] No dependency files found")
+            print("[!] No dependency files found (excluded node_modules/build dirs)")
             return
-        
-        print(f"[*] Found {len(dep_files)} dependency files")
-        
+
+        print(f"[*] Found {len(dep_files)} dependency files (node_modules excluded)")
+
         total_vulns = 0
-        for dep_path in dep_files:
+        sca_start = _time.time()
+
+        for idx, dep_path in enumerate(dep_files, 1):
+            elapsed = _time.time() - sca_start
+            if elapsed >= SCA_PHASE_TIMEOUT:
+                print(f"[!] SCA phase time limit ({SCA_PHASE_TIMEOUT}s) reached after "
+                      f"{idx - 1}/{len(dep_files)} files – moving to next phase")
+                break
+
             try:
                 print(f"[*] Parsing {dep_path.name}...")
                 dependencies = self.dependency_parser.parse(dep_path)
                 print(f"[*] Found {len(dependencies)} dependencies in {dep_path.name}")
-                
+
                 if dependencies:
                     vulnerabilities = self.cve_matcher.match(dependencies)
                     print(f"[+] Found {len(vulnerabilities)} vulnerabilities in {dep_path.name}")
-                    
+
                     for vuln in vulnerabilities:
                         severity_score = self.severity_scorer.calculate_severity_score({
                             'severity': vuln.get('severity', 'MEDIUM'),
                             'owasp_category': 'A06',
                             'confidence': 'high'
                         })
-                        
+
                         finding = {
                             'rule_id': f'SCA-{vuln.get("cve_id", "UNKNOWN")}-{hash(str(dep_path)) % 100000}',
                             'line_number': 0,
@@ -510,7 +584,12 @@ class ScanOrchestrator:
                             'severity_score': severity_score,
                             'owasp_category': 'A06',
                             'owasp_category_full': 'A06:2021 - Vulnerable and Outdated Components',
-                            'description': f"Vulnerable dependency: {vuln['package']} {vuln.get('version', 'unknown')} - {vuln.get('cve_id', 'UNKNOWN')}. {vuln.get('description', '')}",
+                            'description': (
+                                f"Vulnerable dependency: {vuln['package']} "
+                                f"{vuln.get('version', 'unknown')} - "
+                                f"{vuln.get('cve_id', 'UNKNOWN')}. "
+                                f"{vuln.get('description', '')}"
+                            ),
                             'recommendation': f"Update {vuln['package']} to version {vuln.get('fixed_version', 'latest')}",
                             'cve_id': vuln.get('cve_id', 'UNKNOWN'),
                             'package': vuln['package'],
@@ -519,21 +598,22 @@ class ScanOrchestrator:
                             'exploitability': 'high',
                             'scan_type': 'SCA'
                         }
-                        
+
                         # Add remediation
                         try:
                             remediation = self.remediation_fetcher.get_comprehensive_remediation(finding)
                             finding['remediation'] = remediation
-                        except:
+                        except Exception:
                             finding['remediation'] = f"Update {vuln['package']} to a secure version"
-                        
+
                         self.findings.append(finding)
                         total_vulns += 1
-                        
+
             except Exception as e:
                 print(f"[!] Error scanning {dep_path}: {e}")
-        
-        print(f"[+] SCA scan complete: {total_vulns} dependency vulnerabilities found")
+
+        print(f"[+] SCA scan complete: {total_vulns} dependency vulnerabilities found "
+              f"in {_time.time() - sca_start:.1f}s")
     
     def _run_config_scan(self):
         """Run configuration and secrets scanning."""
@@ -616,6 +696,42 @@ class ScanOrchestrator:
         
         # Assess risk
         self.findings = self.risk_engine.assess_findings(self.findings)
+
+        # ═══════════════════════════════════════════════════════════════
+        # EXPOSURE-TIER RISK MULTIPLIER
+        # A SQLi in a public HTTP handler is far more dangerous than the
+        # same pattern in an internal background job or CLI script.
+        # Multipliers adjust severity_score without changing severity label.
+        # ═══════════════════════════════════════════════════════════════
+        _TIER_PATTERNS = {
+            "INTERNET": [
+                "/api/", "/views/", "/routes/", "/controllers/", "/handlers/",
+                "app.py", "server.py", "main.py", "wsgi.py", "asgi.py",
+                "urls.py", "router.py", "endpoint", "webhook",
+            ],
+            "INTERNAL": [
+                "/admin/", "/internal/", "/jobs/", "/tasks/", "/workers/",
+                "/cron/", "/batch/", "/management/",
+            ],
+            "CLI": [
+                "/cli/", "/scripts/", "/bin/", "__main__", "/tools/",
+                "/migrations/", "/fixtures/",
+            ],
+        }
+        _TIER_MULT = {"INTERNET": 1.3, "INTERNAL": 0.9, "CLI": 0.7, "UNKNOWN": 1.0}
+
+        def _detect_tier(fp: str) -> str:
+            fpl = fp.lower()
+            for tier, patterns in _TIER_PATTERNS.items():
+                if any(p in fpl for p in patterns):
+                    return tier
+            return "UNKNOWN"
+
+        for finding in self.findings:
+            tier = _detect_tier(finding.get("file_path", ""))
+            finding["exposure_tier"] = tier
+            raw = finding.get("severity_score", 50)
+            finding["severity_score"] = max(1, min(100, int(raw * _TIER_MULT[tier])))
 
         # ═══════════════════════════════════════════════════════════════
         # STAGE 1: Aggressive Deduplication

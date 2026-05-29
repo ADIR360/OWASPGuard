@@ -3,6 +3,7 @@ CVE matcher for dependency vulnerabilities.
 Uses local CVE database, OSV database, and online sources to match dependencies.
 """
 import json
+import threading
 from pathlib import Path
 from typing import List, Dict, Optional
 from core.cve_fetcher import CVEFetcher
@@ -134,13 +135,35 @@ class CVEMatcher:
                 except Exception as e:
                     pass  # Fallback to other sources
             
-            # Fetch from online sources if enabled (fallback)
-            if self.use_online and self.cve_fetcher:
-                try:
-                    online_vulns = self.cve_fetcher.fetch_vulnerabilities(package, version, ecosystem)
-                    
-                    for vuln in online_vulns:
-                        # Check if version is affected
+            # Fetch from online sources ONLY if OSV + local db found nothing,
+            # and only with a hard wall-clock deadline so a single slow NVD
+            # request cannot stall the entire scan pipeline.
+            osv_or_local_found = any(
+                v.get('source') in ('local_db', 'osv_db')
+                for v in vulnerabilities
+            )
+            if self.use_online and self.cve_fetcher and not osv_or_local_found:
+                _result: List[Dict] = []
+                _exc: List[Exception] = []
+
+                def _fetch():
+                    try:
+                        _result.extend(
+                            self.cve_fetcher.fetch_vulnerabilities(package, version, ecosystem)
+                        )
+                    except Exception as exc:
+                        _exc.append(exc)
+
+                _t = threading.Thread(target=_fetch, daemon=True)
+                _t.start()
+                _t.join(timeout=12)  # hard ceiling: 12 s per dep
+
+                if _exc:
+                    print(f"[!] Error fetching online CVE data for {package}: {_exc[0]}")
+                elif _t.is_alive():
+                    print(f"[!] Online CVE lookup timed out for {package} – skipping")
+                else:
+                    for vuln in _result:
                         if self._is_version_affected(version, vuln.get('affected_versions', [])):
                             vulnerabilities.append({
                                 'package': package,
@@ -152,8 +175,6 @@ class CVEMatcher:
                                 'affected_versions': vuln.get('affected_versions', []),
                                 'source': 'online'
                             })
-                except Exception as e:
-                    print(f"[!] Error fetching online CVE data for {package}: {e}")
         
         # Deduplicate by CVE ID
         seen_cves = set()

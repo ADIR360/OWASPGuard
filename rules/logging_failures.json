@@ -2,20 +2,21 @@
   {
     "id": "A09-LOG-001",
     "language": "python",
-    "pattern": "except\\s+.*:|catch\\s*\\(.*\\)\\s*\\{",
-    "severity": "MEDIUM",
+    "pattern": "except\\s+(Exception|BaseException)\\s*:\\s*$|except\\s*:\\s*$",
+    "severity": "LOW",
+    "confidence_weight": 0.55,
     "owasp": "A09",
-    "description": "Exception handler without logging statement",
-    "recommendation": "Add logging in exception handlers: logger.error('Error occurred', exc_info=True)"
+    "description": "Bare except swallows all exceptions silently — errors may go undetected",
+    "recommendation": "Catch specific exceptions and log with logger.exception() or logger.error('...', exc_info=True)"
   },
   {
-    "id": "A09-LOG-002",
-    "language": "any",
-    "pattern": "login|authenticate|authorize",
-    "severity": "LOW",
+    "id": "A09-LOG-003",
+    "language": "python",
+    "pattern": "password\\s*=\\s*['\"](?!\\*+)[^'\"]{3,}['\"]|secret\\s*=\\s*['\"](?!\\*+)[^'\"]{3,}['\"]",
+    "severity": "MEDIUM",
+    "confidence_weight": 0.70,
     "owasp": "A09",
-    "description": "Authentication function without security logging",
-    "recommendation": "Log authentication attempts, successes, and failures for security monitoring"
+    "description": "Sensitive value may be logged in plaintext",
+    "recommendation": "Mask or redact sensitive fields before logging: logger.info('user=%s pwd=***', user)"
   }
 ]
-
