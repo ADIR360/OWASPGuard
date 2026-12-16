@@ -1,0 +1,49 @@
+2026-05-17 09:05:54,979 [GNNTrainer] train_from_feedback() triggered — label_count=13732
+2026-05-17 09:06:00,195 [GNNTrainer] FP Feedback source: 4356 label-0 samples
+2026-05-17 09:06:00,215 [GNNTrainer] Auto-suppressed patterns: 0 additional label-0
+2026-05-17 09:06:00,574 [GNNTrainer] AI Triage source: 1858 new samples
+2026-05-17 09:06:00,609 [GNNTrainer] Exploitability Engine source: 4 label-1
+2026-05-17 09:06:00,609 [GNNTrainer] Total labelled samples collected: 6218
+2026-05-17 09:06:00,613 [GNNTrainer] Local samples: 6218
+2026-05-17 09:06:00,623 [WebFetcher] Cache expired (118.9h old, TTL=24h)
+2026-05-17 09:06:00,624 [GNNTrainer] Web cache: {'available': False, 'n_tp': 0, 'n_fp': 0, 'age_h': None}
+2026-05-17 09:06:00,632 [WebFetcher] Cache expired (118.9h old, TTL=24h)
+2026-05-17 09:06:00,632 [WebFetcher] Fetching fresh web training data…
+2026-05-17 09:06:00,633 [WebFetcher] Starting NVD fetch (max=50000, pageSize=2000)…
+2026-05-17 09:06:04,006 [WebFetcher] NVD page 0–2000 / 351301 (total=351301)
+2026-05-17 09:06:08,205 [WebFetcher] NVD page 2000–4000 / 351301 (total=351301)
+2026-05-17 09:06:12,837 [WebFetcher] NVD page 4000–6000 / 351301 (total=351301)
+2026-05-17 09:06:18,042 [WebFetcher] NVD page 6000–8000 / 351301 (total=351301)
+2026-05-17 09:06:25,226 [WebFetcher] NVD page 8000–10000 / 351301 (total=351301)
+2026-05-17 09:06:29,935 [WebFetcher] NVD page 10000–12000 / 351301 (total=351301)
+2026-05-17 09:06:35,149 [WebFetcher] NVD page 12000–14000 / 351301 (total=351301)
+2026-05-17 09:06:39,630 [WebFetcher] NVD page 14000–16000 / 351301 (total=351301)
+2026-05-17 09:06:44,178 [WebFetcher] NVD page 16000–18000 / 351301 (total=351301)
+2026-05-17 09:06:48,738 [WebFetcher] NVD page 18000–20000 / 351301 (total=351301)
+2026-05-17 09:06:54,226 [WebFetcher] NVD page 20000–22000 / 351301 (total=351301)
+2026-05-17 09:06:56,724 [WebFetcher] NVD request failed (start=22000): HTTP Error 429: Too Many Requests
+2026-05-17 09:06:56,724 [WebFetcher] NVD fetch complete: 22000 raw CVEs
+2026-05-17 09:06:56,913 [WebFetcher] Parsed 22000 usable TPs from 22000 raw CVEs
+2026-05-17 09:06:56,952 [WebFetcher] Generated 14666 synthetic FP samples (ratio=40%)
+2026-05-17 09:06:57,114 [WebFetcher] Saved 36666 samples to cache (22000 TP, 14666 FP)
+2026-05-17 09:06:57,180 [GNNTrainer] Web samples fetched: 36666
+2026-05-17 09:06:57,195 [GNNTrainer] Building graphs for 42884 samples (local=6218 + web=36666)…
+2026-05-17 09:07:00,016 [GNNTrainer] Graph build complete: 42884 usable / 0 failed (total=42884)
+2026-05-17 09:07:00,077 [GNNTrainer] Train=34307 Val=8577 | pos=18025 neg=16282 pos_weight=0.90
+2026-05-17 09:07:00,384 [GNNTrainer] F1 before training: 0.6972
+2026-05-17 09:07:03,291 [GNNTrainer] Epoch 1/100 — loss=0.0158 val_f1=0.9984 best=0.6972 patience=0/10
+2026-05-17 09:07:06,012 [GNNTrainer] Epoch 2/100 — loss=0.0040 val_f1=0.9992 best=0.9984 patience=0/10
+2026-05-17 09:07:08,800 [GNNTrainer] Epoch 3/100 — loss=0.0035 val_f1=0.9996 best=0.9992 patience=0/10
+2026-05-17 09:07:11,508 [GNNTrainer] Epoch 4/100 — loss=0.0028 val_f1=0.9986 best=0.9996 patience=0/10
+2026-05-17 09:07:14,237 [GNNTrainer] Epoch 5/100 — loss=0.0028 val_f1=0.9984 best=0.9996 patience=1/10
+2026-05-17 09:07:17,051 [GNNTrainer] Epoch 6/100 — loss=0.0026 val_f1=0.9988 best=0.9996 patience=2/10
+2026-05-17 09:07:19,780 [GNNTrainer] Epoch 7/100 — loss=0.0025 val_f1=0.9996 best=0.9996 patience=3/10
+2026-05-17 09:07:22,526 [GNNTrainer] Epoch 8/100 — loss=0.0028 val_f1=0.9988 best=0.9996 patience=4/10
+2026-05-17 09:07:25,253 [GNNTrainer] Epoch 9/100 — loss=0.0027 val_f1=0.9988 best=0.9996 patience=5/10
+2026-05-17 09:07:27,992 [GNNTrainer] Epoch 10/100 — loss=0.0025 val_f1=0.9988 best=0.9996 patience=6/10
+2026-05-17 09:07:30,838 [GNNTrainer] Epoch 11/100 — loss=0.0028 val_f1=0.9987 best=0.9996 patience=7/10
+2026-05-17 09:07:33,569 [GNNTrainer] Epoch 12/100 — loss=0.0026 val_f1=0.9988 best=0.9996 patience=8/10
+2026-05-17 09:07:36,372 [GNNTrainer] Epoch 13/100 — loss=0.0026 val_f1=0.9988 best=0.9996 patience=9/10
+2026-05-17 09:07:36,372 [GNNTrainer] Early stopping at epoch 13 (patience=10)
+2026-05-17 09:07:36,380 [GNNTrainer] Checkpoint saved → /Users/meetadubey120/Desktop/Major 2/OWASPGuard/OWASPGuard/models/gnn_learned.pt (val_f1=0.9996, samples=42884)
+2026-05-17 09:07:36,381 [GNNTrainer] ✓ Done — f1: 0.6972 → 0.9996 | epochs=13 | samples=42884 (local=6218 web=36666) | duration=101.4s | model_swapped=True

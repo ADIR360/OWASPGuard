@@ -16,6 +16,9 @@ code falls through to LightGBM / heuristic.
 from typing import Tuple, Dict, Optional
 
 try:
+    import os
+    if os.environ.get("SKIP_ML_MODELS") == "1":
+        raise ImportError("Skipping ML models because SKIP_ML_MODELS=1 is set")
     from transformers import AutoTokenizer, AutoModelForSequenceClassification
     import torch
 

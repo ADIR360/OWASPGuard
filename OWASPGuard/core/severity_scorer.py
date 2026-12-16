@@ -1,220 +1,232 @@
 """
 Numeric severity scoring system (1-100).
-Provides precise severity ratings for vulnerabilities.
+
+Scoring strategy (in priority order):
+  1. CVSS v3.1 base score (when vuln-type has a known vector)
+  2. Legacy heuristic model (base + impact + exploitability adjustments)
+
+Every score is clamped to 1-100 and traceable.
 """
-from typing import Dict
+from typing import Dict, Optional
 from enum import Enum
 
 
 class SeverityLevel(Enum):
-    """Severity level enumeration."""
     CRITICAL = (90, 100)
-    HIGH = (70, 89)
-    MEDIUM = (40, 69)
-    LOW = (20, 39)
-    INFO = (1, 19)
+    HIGH     = (70, 89)
+    MEDIUM   = (40, 69)
+    LOW      = (20, 39)
+    INFO     = (1,  19)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CVSS v3.1 metric weights   (NIST CVSS v3.1 specification)
+# ─────────────────────────────────────────────────────────────────────────────
+_AV  = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20}   # Attack Vector
+_AC  = {"L": 0.77, "H": 0.44}                           # Attack Complexity
+_PR  = {"N": 0.85, "L": 0.62, "H": 0.27}               # Privileges Required
+_UI  = {"N": 0.85, "R": 0.62}                           # User Interaction
+_CIA = {"N": 0.00, "L": 0.22, "H": 0.56}               # C / I / A Impact
+
+
+def _cvss31(av="N", ac="L", pr="N", ui="N", s="U",
+            c="H", i="H", a="N") -> float:
+    """Compute CVSS v3.1 base score (0.0–10.0).
+
+    Scope values: "U" = Unchanged, "C" = Changed.
+    Returns score rounded to 1 decimal.
+    """
+    iss = 1.0 - (1 - _CIA[c]) * (1 - _CIA[i]) * (1 - _CIA[a])
+    if s == "U":
+        impact = 6.42 * iss
+        exploit = 8.22 * _AV[av] * _AC[ac] * _PR[pr] * _UI[ui]
+    else:
+        impact  = 7.52 * (iss - 0.029) - 3.25 * ((iss - 0.02) ** 15)
+        exploit = 8.22 * _AV[av] * _AC[ac] * _PR[pr] * _UI[ui]
+
+    if impact <= 0:
+        return 0.0
+
+    base = min(impact + exploit, 10.0)
+    # CVSS Roundup: smallest value ≥ score with 1 decimal place
+    import math
+    return math.ceil(base * 10) / 10.0
+
+
+# Default CVSS vectors per vuln_type (conservative estimates)
+# Format: (AV, AC, PR, UI, Scope, C, I, A)
+_CVSS_VECTORS: Dict[str, tuple] = {
+    # Injection
+    "sql_injection":            ("N", "L", "N", "N", "U", "H", "H", "N"),
+    "sqli":                     ("N", "L", "N", "N", "U", "H", "H", "N"),
+    "nosql_injection":          ("N", "L", "N", "N", "U", "H", "H", "N"),
+    "command_injection":        ("N", "L", "N", "N", "C", "H", "H", "H"),
+    "code_injection":           ("N", "L", "N", "N", "C", "H", "H", "H"),
+    "unsafe_eval":              ("N", "L", "N", "N", "C", "H", "H", "H"),
+    "xxe":                      ("N", "L", "N", "N", "U", "H", "L", "N"),
+    "xss":                      ("N", "L", "N", "R", "C", "L", "L", "N"),
+    "stored_xss":               ("N", "L", "N", "N", "C", "L", "H", "N"),
+    "ssti":                     ("N", "L", "N", "N", "C", "H", "H", "H"),
+    "ldap_injection":           ("N", "L", "N", "N", "U", "H", "H", "N"),
+    "xpath_injection":          ("N", "L", "N", "N", "U", "H", "N", "N"),
+    "log_injection":            ("N", "L", "N", "N", "U", "L", "L", "N"),
+    # Crypto
+    "hardcoded_secret":         ("N", "L", "N", "N", "U", "H", "H", "N"),
+    "hardcoded_credential":     ("N", "L", "N", "N", "U", "H", "H", "N"),
+    "hardcoded_aws_key":        ("N", "L", "N", "N", "U", "H", "H", "N"),
+    "weak_hash":                ("N", "L", "N", "N", "U", "H", "N", "N"),
+    "weak_crypto":              ("N", "L", "N", "N", "U", "H", "N", "N"),
+    "weak_random":              ("N", "L", "N", "N", "U", "L", "L", "N"),
+    "ssl_verification_disabled":("N", "H", "N", "N", "U", "H", "L", "N"),
+    # Access control
+    "idor":                     ("N", "L", "L", "N", "U", "H", "H", "N"),
+    "path_traversal":           ("N", "L", "L", "N", "U", "H", "L", "N"),
+    "directory_traversal":      ("N", "L", "L", "N", "U", "H", "L", "N"),
+    "privilege_escalation":     ("N", "L", "L", "N", "U", "H", "H", "N"),
+    "csrf":                     ("N", "L", "N", "R", "U", "N", "H", "N"),
+    "cors_wildcard":            ("N", "L", "N", "N", "U", "L", "L", "N"),
+    # Deserialization
+    "unsafe_deserialization":   ("N", "L", "N", "N", "U", "H", "H", "H"),
+    # SSRF
+    "ssrf":                     ("N", "L", "N", "N", "C", "H", "L", "N"),
+    # Config
+    "debug_enabled":            ("N", "L", "N", "N", "U", "L", "N", "N"),
+    "info_disclosure":          ("N", "L", "N", "N", "U", "L", "N", "N"),
+    "exposed_actuator":         ("N", "L", "N", "N", "U", "H", "L", "N"),
+    "missing_auth":             ("N", "L", "N", "N", "U", "H", "H", "N"),
+    # SCA / dependencies
+    "vulnerable_dependency":    ("N", "L", "N", "N", "U", "H", "H", "N"),
+}
+
+
+def _cvss_score_for_finding(finding: Dict) -> Optional[float]:
+    """Return CVSS v3.1 base score if a known vector exists, else None."""
+    vuln_type = (
+        finding.get("type") or
+        finding.get("vuln_type") or
+        finding.get("secret_type") or ""
+    ).lower().strip()
+
+    # Exact match
+    if vuln_type in _CVSS_VECTORS:
+        return _cvss31(*_CVSS_VECTORS[vuln_type])
+
+    # Partial match — catch variants like "sql_injection_union", "stored_xss_dom" etc.
+    for key, vector in _CVSS_VECTORS.items():
+        if key in vuln_type or vuln_type in key:
+            return _cvss31(*vector)
+
+    return None
+
+
+def _cvss_to_100(cvss: float) -> int:
+    """Map CVSS 0-10 to 1-100 (linear, preserve granularity)."""
+    return max(1, min(100, round(cvss * 10)))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Legacy heuristic weights   (used as fallback)
+# ─────────────────────────────────────────────────────────────────────────────
+_BASE_SEVERITY = {"CRITICAL": 90, "HIGH": 70, "MEDIUM": 50, "LOW": 30, "INFO": 10}
+_IMPACT        = {
+    "data_breach": 15, "system_compromise": 20, "authentication_bypass": 18,
+    "privilege_escalation": 17, "code_execution": 20, "information_disclosure": 10, "dos": 8,
+}
+_EXPLOITABILITY = {
+    "remote": 10, "network": 8, "local": 5, "physical": 2,
+    "low_complexity": 8, "medium_complexity": 5, "high_complexity": 2,
+}
 
 
 class SeverityScorer:
+    """Calculates numeric severity scores (1-100) for vulnerability findings.
+
+    Scoring strategy:
+      1. CVSS v3.1 base score — used whenever the vuln type has a known vector.
+      2. Legacy heuristic — base + impact + exploitability factors (fallback).
+
+    Both paths apply a confidence multiplier at the end.
     """
-    Calculates numeric severity scores (1-100) for vulnerabilities.
-    Considers multiple factors for accurate scoring.
-    """
-    
-    def __init__(self):
-        """Initialize severity scorer."""
-        # Base severity weights
-        self.base_severity_weights = {
-            'CRITICAL': 90,
-            'HIGH': 70,
-            'MEDIUM': 50,
-            'LOW': 30,
-            'INFO': 10,
-        }
-        
-        # Impact factors
-        self.impact_factors = {
-            'data_breach': 15,      # Can lead to data breach
-            'system_compromise': 20, # Can compromise system
-            'authentication_bypass': 18, # Bypasses authentication
-            'privilege_escalation': 17,  # Allows privilege escalation
-            'code_execution': 20,   # Allows code execution
-            'information_disclosure': 10, # Information disclosure
-            'dos': 8,               # Denial of service
-        }
-        
-        # Exploitability factors
-        self.exploitability_factors = {
-            'remote': 10,          # Remotely exploitable
-            'network': 8,          # Network accessible
-            'local': 5,            # Requires local access
-            'physical': 2,         # Requires physical access
-            'low_complexity': 8,   # Easy to exploit
-            'medium_complexity': 5,
-            'high_complexity': 2,
-        }
-    
+
     def calculate_severity_score(self, finding: Dict) -> int:
-        """
-        Calculate numeric severity score (1-100).
-        
-        Args:
-            finding: Finding dictionary with vulnerability details
-        
-        Returns:
-            Integer severity score from 1-100
-        """
-        # Start with base severity
-        base_severity = finding.get('severity', 'MEDIUM')
-        base_score = self.base_severity_weights.get(base_severity, 50)
-        
-        # Adjust based on vulnerability type
-        vuln_type = finding.get('owasp_category', '')
-        owasp_code = finding.get('owasp_code', '')
-        
-        # Impact adjustments
-        impact_score = self._calculate_impact(finding, vuln_type, owasp_code)
-        
-        # Exploitability adjustments
-        exploitability_score = self._calculate_exploitability(finding)
-        
-        # Confidence adjustments (handle both string and numeric confidence)
-        raw_confidence = finding.get('confidence', 'medium')
-        if isinstance(raw_confidence, (int, float)):
-            # Numeric confidence assumed 0.0–1.0; map to buckets
-            try:
-                c_val = float(raw_confidence)
-            except (TypeError, ValueError):
-                c_val = 0.8
-            if c_val >= 0.8:
-                confidence_key = 'high'
-            elif c_val >= 0.5:
-                confidence_key = 'medium'
-            else:
-                confidence_key = 'low'
-        else:
-            confidence_key = str(raw_confidence).lower()
+        """Calculate a 1-100 severity score for a finding.
 
-        confidence_multiplier = {
-            'high': 1.0,
-            'medium': 0.9,
-            'low': 0.7,
-        }.get(confidence_key, 0.9)
-        
-        # Calculate final score
-        final_score = base_score + impact_score + exploitability_score
-        final_score = int(final_score * confidence_multiplier)
-        
-        # Clamp to 1-100 range
-        final_score = max(1, min(100, final_score))
-        
-        return final_score
-    
-    def _calculate_impact(self, finding: Dict, vuln_type: str, owasp_code: str) -> float:
-        """Calculate impact score."""
+        Returns:
+            Integer in range [1, 100].
+        """
+        # ── Path 1: CVSS v3.1 ────────────────────────────────────────────────
+        cvss = _cvss_score_for_finding(finding)
+        if cvss is not None:
+            base_score = _cvss_to_100(cvss)
+            # Store for auditability
+            finding["cvss_score"] = cvss
+            finding["scoring_method"] = "cvss_v31"
+        else:
+            # ── Path 2: Legacy heuristic ─────────────────────────────────────
+            severity    = finding.get("severity", "MEDIUM").upper()
+            base_score  = _BASE_SEVERITY.get(severity, 50)
+            vuln_type   = finding.get("owasp_category", "")
+            owasp_code  = finding.get("owasp_code", "")
+            base_score += self._heuristic_impact(finding, vuln_type, owasp_code)
+            base_score += self._heuristic_exploitability(finding)
+            finding["scoring_method"] = "heuristic"
+
+        # ── Confidence multiplier (shared) ───────────────────────────────────
+        raw_conf = finding.get("confidence", "medium")
+        if isinstance(raw_conf, (int, float)):
+            c = float(raw_conf)
+            bucket = "high" if c >= 0.8 else "medium" if c >= 0.5 else "low"
+        else:
+            bucket = str(raw_conf).lower()
+        mult = {"high": 1.0, "medium": 0.9, "low": 0.7}.get(bucket, 0.9)
+
+        return max(1, min(100, int(base_score * mult)))
+
+    # ── Legacy helpers ────────────────────────────────────────────────────────
+    def _heuristic_impact(self, finding: Dict, vuln_type: str, owasp_code: str) -> float:
         impact = 0.0
-        
-        # SQL Injection - high impact
-        if 'A03' in owasp_code or 'injection' in vuln_type.lower():
-            if 'sql' in finding.get('description', '').lower():
-                impact += self.impact_factors['data_breach']
-                impact += self.impact_factors['system_compromise']
-        
-        # Command Injection - very high impact
-        if 'command' in finding.get('description', '').lower():
-            impact += self.impact_factors['code_execution']
-            impact += self.impact_factors['system_compromise']
-        
-        # XSS - medium-high impact
-        if 'xss' in finding.get('description', '').lower() or 'cross-site' in finding.get('description', '').lower():
-            impact += self.impact_factors['authentication_bypass']
-            impact += self.impact_factors['information_disclosure']
-        
-        # Broken Access Control - high impact
-        if 'A01' in owasp_code or 'access' in vuln_type.lower():
-            impact += self.impact_factors['privilege_escalation']
-            impact += self.impact_factors['authentication_bypass']
-        
-        # Cryptographic Failures - high impact
-        if 'A02' in owasp_code or 'crypto' in vuln_type.lower():
-            impact += self.impact_factors['data_breach']
-            impact += self.impact_factors['information_disclosure']
-        
-        # SSRF - high impact
-        if 'A10' in owasp_code or 'ssrf' in vuln_type.lower():
-            impact += self.impact_factors['system_compromise']
-            impact += self.impact_factors['information_disclosure']
-        
-        # Hardcoded secrets - critical
-        if 'secret' in finding.get('description', '').lower() or 'password' in finding.get('description', '').lower():
-            impact += self.impact_factors['system_compromise']
-            impact += self.impact_factors['authentication_bypass']
-        
-        return min(impact, 20.0)  # Cap impact at 20 points
-    
-    def _calculate_exploitability(self, finding: Dict) -> float:
-        """Calculate exploitability score."""
-        exploitability = 0.0
-        
-        # Check if remotely exploitable
-        if finding.get('url') or 'http' in str(finding.get('file_path', '')).lower():
-            exploitability += self.exploitability_factors['remote']
-            exploitability += self.exploitability_factors['network']
-        
-        # Check exploitability level
-        exploit_level = finding.get('exploitability', 'medium').lower()
-        if exploit_level == 'high':
-            exploitability += self.exploitability_factors['low_complexity']
-        elif exploit_level == 'medium':
-            exploitability += self.exploitability_factors['medium_complexity']
-        else:
-            exploitability += self.exploitability_factors['high_complexity']
-        
-        # Check if authentication required
-        if 'auth' in finding.get('file_path', '').lower() or 'login' in finding.get('file_path', '').lower():
-            exploitability -= 3  # Slightly harder if requires auth
-        
-        return min(exploitability, 15.0)  # Cap exploitability at 15 points
-    
-    def get_severity_level(self, score: int) -> str:
-        """
-        Get severity level from numeric score.
-        
-        Args:
-            score: Numeric severity score (1-100)
-        
-        Returns:
-            Severity level string
-        """
-        if score >= 90:
-            return 'CRITICAL'
-        elif score >= 70:
-            return 'HIGH'
-        elif score >= 40:
-            return 'MEDIUM'
-        elif score >= 20:
-            return 'LOW'
-        else:
-            return 'INFO'
-    
-    def get_severity_color(self, score: int) -> str:
-        """
-        Get color code for severity score.
-        
-        Args:
-            score: Numeric severity score
-        
-        Returns:
-            Hex color code
-        """
-        if score >= 90:
-            return '#e74c3c'  # Red
-        elif score >= 70:
-            return '#e67e22'  # Orange
-        elif score >= 40:
-            return '#f39c12'  # Yellow
-        elif score >= 20:
-            return '#3498db'  # Blue
-        else:
-            return '#95a5a6'  # Gray
+        desc = finding.get("description", "").lower()
+        if "A03" in owasp_code or "injection" in vuln_type.lower():
+            if "sql" in desc:
+                impact += _IMPACT["data_breach"] + _IMPACT["system_compromise"]
+        if "command" in desc:
+            impact += _IMPACT["code_execution"] + _IMPACT["system_compromise"]
+        if "xss" in desc or "cross-site" in desc:
+            impact += _IMPACT["authentication_bypass"] + _IMPACT["information_disclosure"]
+        if "A01" in owasp_code or "access" in vuln_type.lower():
+            impact += _IMPACT["privilege_escalation"] + _IMPACT["authentication_bypass"]
+        if "A02" in owasp_code or "crypto" in vuln_type.lower():
+            impact += _IMPACT["data_breach"] + _IMPACT["information_disclosure"]
+        if "A10" in owasp_code or "ssrf" in vuln_type.lower():
+            impact += _IMPACT["system_compromise"] + _IMPACT["information_disclosure"]
+        if "secret" in desc or "password" in desc:
+            impact += _IMPACT["system_compromise"] + _IMPACT["authentication_bypass"]
+        return min(impact, 20.0)
 
+    def _heuristic_exploitability(self, finding: Dict) -> float:
+        exploit = 0.0
+        if finding.get("url") or "http" in str(finding.get("file_path", "")).lower():
+            exploit += _EXPLOITABILITY["remote"] + _EXPLOITABILITY["network"]
+        level = finding.get("exploitability", "medium").lower()
+        exploit += {"high": _EXPLOITABILITY["low_complexity"],
+                    "medium": _EXPLOITABILITY["medium_complexity"],
+                    }.get(level, _EXPLOITABILITY["high_complexity"])
+        fp = finding.get("file_path", "").lower()
+        if "auth" in fp or "login" in fp:
+            exploit -= 3
+        return min(exploit, 15.0)
+
+    # ── Utilities ─────────────────────────────────────────────────────────────
+    def get_severity_level(self, score: int) -> str:
+        if score >= 90: return "CRITICAL"
+        if score >= 70: return "HIGH"
+        if score >= 40: return "MEDIUM"
+        if score >= 20: return "LOW"
+        return "INFO"
+
+    def get_severity_color(self, score: int) -> str:
+        if score >= 90: return "#e74c3c"
+        if score >= 70: return "#e67e22"
+        if score >= 40: return "#f39c12"
+        if score >= 20: return "#3498db"
+        return "#95a5a6"

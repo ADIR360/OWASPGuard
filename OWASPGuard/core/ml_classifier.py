@@ -40,10 +40,27 @@ class VulnerabilityClassifier:
       - Accuracy: ~82-88% on held-out validation
     """
 
+    # Mapping from vuln_type / owasp_category keywords → specialist model filename
+    SPECIALIST_MAP = {
+        "sql_injection": "vuln_sqli",  "sqli": "vuln_sqli",  "sql": "vuln_sqli",
+        "command_injection": "vuln_cmdi",  "cmdi": "vuln_cmdi",  "os_command": "vuln_cmdi",
+        "xss": "vuln_xss",  "cross_site_scripting": "vuln_xss",
+        "path_traversal": "vuln_path",  "directory_traversal": "vuln_path",  "lfi": "vuln_path",
+        "crypto": "vuln_crypto",  "hardcoded_secret": "vuln_crypto",  "weak_crypto": "vuln_crypto",
+        "ssrf": "vuln_ssrf",  "server_side_request_forgery": "vuln_ssrf",
+        "deserialization": "vuln_deser",  "pickle": "vuln_deser",  "insecure_deserialization": "vuln_deser",
+        "auth": "vuln_auth",  "auth_failure": "vuln_auth",  "authentication": "vuln_auth",  "broken_auth": "vuln_auth",
+        "logging": "vuln_log",  "logging_failure": "vuln_log",  "log_injection": "vuln_log",
+        # OWASP category codes
+        "a01": "vuln_path",  "a02": "vuln_crypto",  "a03": "vuln_sqli",
+        "a07": "vuln_auth",  "a08": "vuln_deser",  "a09": "vuln_log",  "a10": "vuln_ssrf",
+    }
+
     def __init__(self, model_path: str = "models/vuln_classifier.txt"):
         self.model_path = Path(model_path)
         self.model = None
         self.label_encoders = {}
+        self.specialist_models = {}   # {model_basename: lgb.Booster}
 
         # Hugging Face classifier (preferred when available)
         self.hf_classifier = HfVulnerabilityClassifier()
@@ -52,10 +69,17 @@ class VulnerabilityClassifier:
             if self.model_path.exists():
                 self.load_model()
             else:
-                # Auto-train on first startup so LightGBM tier is always ready
-                print("[ML] No LightGBM model found — auto-training on built-in dataset...")
-                training_data = TrainingDataGenerator.generate_all_examples()
+                # Auto-train on first startup with 50K+ dataset
+                print("[ML] No LightGBM model found — auto-training on 50K+ dataset...")
+                try:
+                    from core.training_data_generator import MassiveTrainingDataGenerator
+                    training_data = MassiveTrainingDataGenerator.generate_all()
+                except ImportError:
+                    training_data = TrainingDataGenerator.generate_all_examples()
                 self.train(training_data)
+
+            # Load specialized per-vulnerability models
+            self._load_specialist_models()
 
     # ------------------------------------------------------------------
     # Feature extraction
@@ -267,12 +291,43 @@ class VulnerabilityClassifier:
     # Prediction
     # ------------------------------------------------------------------
 
+    def _load_specialist_models(self):
+        """Load all available per-vulnerability specialist models."""
+        models_dir = self.model_path.parent
+        specialist_files = [
+            "vuln_sqli", "vuln_cmdi", "vuln_xss", "vuln_path",
+            "vuln_crypto", "vuln_ssrf", "vuln_deser", "vuln_auth", "vuln_log",
+        ]
+        for basename in specialist_files:
+            path = models_dir / f"{basename}.txt"
+            if path.exists():
+                try:
+                    self.specialist_models[basename] = lgb.Booster(model_file=str(path))
+                    print(f"[ML] Specialist loaded: {basename}")
+                except Exception as e:
+                    print(f"[ML] Failed to load specialist {basename}: {e}")
+        if self.specialist_models:
+            print(f"[ML] {len(self.specialist_models)} specialist models ready")
+
+    def _get_specialist(self, context: Dict) -> 'lgb.Booster | None':
+        """Return the best specialist model for the given finding context."""
+        if not self.specialist_models:
+            return None
+        # Try vuln_type, type, owasp_category keys
+        for key in ("vuln_type", "type", "owasp_category"):
+            val = (context or {}).get(key, "").lower().replace("-", "_").replace(" ", "_")
+            if val in self.SPECIALIST_MAP:
+                basename = self.SPECIALIST_MAP[val]
+                if basename in self.specialist_models:
+                    return self.specialist_models[basename]
+        return None
+
     def predict(self, code_snippet: str, context: Dict = None) -> Tuple[bool, float]:
         """
         Predict if code is vulnerable.
 
         Args:
-            code_snippet: Code to analyze (ideally ±5-line context window)
+            code_snippet: Code to analyze (ideally ±10-line context window)
             context: Additional context dict (file_path, type, etc.)
 
         Returns:
@@ -284,13 +339,28 @@ class VulnerabilityClassifier:
             if hf_conf >= 0.5:
                 return is_hf_vuln, hf_conf
 
-        # 2) LightGBM model
-        if self.model is not None:
-            features = self.extract_features(code_snippet, context)
-            probability = float(self.model.predict(features.reshape(1, -1))[0])
+        features = self.extract_features(code_snippet, context)
+        feat_2d = features.reshape(1, -1)
+
+        # 2) Specialist LightGBM model (per-vulnerability type)
+        specialist = self._get_specialist(context or {})
+        if specialist is not None:
+            spec_prob = float(specialist.predict(feat_2d)[0])
+            # Blend with general model if available for robustness
+            if self.model is not None:
+                gen_prob = float(self.model.predict(feat_2d)[0])
+                # Weight specialist 70%, general 30%
+                probability = 0.7 * spec_prob + 0.3 * gen_prob
+            else:
+                probability = spec_prob
             return probability > 0.5, probability
 
-        # 3) Heuristic fallback
+        # 3) General LightGBM model
+        if self.model is not None:
+            probability = float(self.model.predict(feat_2d)[0])
+            return probability > 0.5, probability
+
+        # 4) Heuristic fallback
         return self._rule_based_predict(code_snippet)
 
     def _rule_based_predict(self, code: str) -> Tuple[bool, float]:
@@ -664,7 +734,13 @@ class TrainingDataGenerator:
     # ---- Combined dataset -----------------------------------------------
     @staticmethod
     def generate_all_examples() -> List[Tuple[str, Dict, int]]:
-        """Generate complete shuffled training dataset (~780 examples)."""
+        """Generate training dataset. Uses 50K+ MassiveTrainingDataGenerator if available."""
+        try:
+            from core.training_data_generator import MassiveTrainingDataGenerator
+            return MassiveTrainingDataGenerator.generate_all()
+        except ImportError:
+            pass
+        # Fallback to built-in ~780 examples
         examples = []
         examples.extend(TrainingDataGenerator.generate_sql_injection_examples())
         examples.extend(TrainingDataGenerator.generate_command_injection_examples())

@@ -1,0 +1,1190 @@
+
+================================================================================
+OWASPGUARD — OFFLINE AI-POWERED OWASP TOP 10 SECURITY SCANNER
+COMPREHENSIVE TECHNICAL DOCUMENTATION
+================================================================================
+University of Petroleum and Energy Studies (UPES)
+School of Computer Science
+B.Tech CSE (Cyber Security & Forensics)
+Major Project — II | Academic Year 2024–25
+Guide: Dr. Akashdeep Bhardwaj
+Authors: Arush Dubey (500106703), Yuvraj Mehra (500106775)
+================================================================================
+
+TABLE OF CONTENTS
+-----------------
+1.  Project Overview & Philosophy
+2.  The Problem OWASPGuard Solves
+3.  Architecture — The Five Tiers
+4.  Entry Points (How You Start a Scan)
+5.  Core Engine — ScanOrchestrator
+6.  File Discovery — FileLoader
+7.  Rule Engine — How Rules Are Defined and Applied
+8.  OWASP Mapper — Categorising Every Finding
+9.  SAST Scanners — Python and JavaScript
+10. OWASP-Specific Scanners (A01–A10)
+11. Software Composition Analysis (SCA)
+12. Secrets and Configuration Scanning
+13. Infrastructure-as-Code and CI/CD Scanning
+14. Taint Analysis Engine
+15. Entropy Scanner — Finding Secrets with Math
+16. The ML Waterfall Classifier — Three Stages
+17. Stage 1: HuggingFace CodeBERT
+18. Stage 2: LightGBM with 55 Features
+19. Stage 3: Rule-Based Heuristic Fallback
+20. Ollama Verifier — Per-Finding AI Verification
+21. The SecurityCouncil — 5-Agent Adversarial Debate
+22. The ExploitabilityEngine — CVSS and PoC Generation
+23. Risk Engine — Composite Scoring
+24. Severity Scorer
+25. Deduplication and Grouping
+26. Parallel Scanning Architecture
+27. The FastAPI REST Server
+28. Authentication — Argon2id + JWT
+29. Database Models (SQLAlchemy ORM)
+30. Report Generation (JSON, PDF, HTML)
+31. GUI — tkinter and PySide6
+32. CLI — Click Commands
+33. Performance Characteristics
+34. Testing and Validation Results
+35. Comparison with Existing Tools
+36. Rule Files in Detail
+37. Why Each Design Decision Was Made
+
+================================================================================
+SECTION 1: PROJECT OVERVIEW AND PHILOSOPHY
+================================================================================
+
+OWASPGuard is a fully offline, AI-powered security analysis platform that
+scans source code repositories for vulnerabilities mapped to the OWASP Top 10
+2021 standard. The entire system — from code scanning to AI-driven false
+positive elimination — runs on the developer's own machine without sending a
+single byte of code to any external server.
+
+The project was built around three core philosophical pillars:
+
+PILLAR 1: OFFLINE FIRST
+Every component works without internet. The CVE database (295 MB SQLite) is
+bundled locally. The LLM models run via Ollama on the developer's GPU/CPU.
+The ML models (LightGBM, CodeBERT) are saved to disk after first training.
+No API keys, no cloud calls, no data leakage.
+
+PILLAR 2: LAYERED VALIDATION (NOT JUST REGEX)
+Most security scanners are regex machines — they flag a pattern and move on.
+OWASPGuard uses five stacked detection layers:
+  Layer 1: Rule-based regex/AST pattern matching (fast, high recall)
+  Layer 2: ML classification (CodeBERT + LightGBM — semantic understanding)
+  Layer 3: Ollama phi3:mini per-finding AI verification (context reasoning)
+  Layer 4: SecurityCouncil 5-agent adversarial debate (borderline cases)
+  Layer 5: ExploitabilityEngine CVSS scoring (impact quantification)
+Each layer filters and enriches findings from the previous one.
+
+PILLAR 3: EXPLAINABILITY
+Every finding includes: the exact line of code, the OWASP category, the
+severity score (1–100), the ML confidence, the AI reasoning text, a concrete
+exploit payload, a recommended fix, and a CVSS base score. Developers get
+enough context to understand and fix the issue immediately.
+
+================================================================================
+SECTION 2: THE PROBLEM OWASPGUARD SOLVES
+================================================================================
+
+PROBLEM A — CLOUD DEPENDENCY
+Tools like Snyk, Checkmarx, and SonarCloud require your source code to be
+uploaded to their servers. For companies handling classified data, healthcare
+records, or financial systems this is unacceptable. OWASPGuard never touches
+the network during a scan.
+
+PROBLEM B — HIGH FALSE POSITIVE RATES
+Industry-standard false positive rates for SAST tools run 35–40%. This means
+nearly HALF of all alerts require manual review just to be dismissed. This
+causes "alert fatigue" — developers stop trusting the tool and start ignoring
+alerts, including real ones. OWASPGuard's multi-layer validation reduces the
+false positive rate to below 10% post-SecurityCouncil review.
+
+PROBLEM C — BLACK-BOX DETECTION
+A tool that says "SQL injection found on line 42" without explaining WHY or
+HOW is not useful. OWASPGuard's AI agents reason about each finding, cite
+specific line numbers and variable names, generate a proof-of-concept exploit,
+and provide a one-line secure code fix.
+
+PROBLEM D — NO INTEGRATION OF MULTIPLE METHODOLOGIES
+Existing tools specialise: Bandit does Python SAST. Snyk does SCA. Semgrep
+does pattern matching. None combine AST analysis + taint tracking + ML + AI
+debate + exploit generation + IaC scanning in one offline tool. OWASPGuard
+does all of this.
+
+================================================================================
+SECTION 3: ARCHITECTURE — THE FIVE TIERS
+================================================================================
+
+The overall architecture is divided into five functional tiers that data flows
+through sequentially during a scan.
+
+TIER 1: ENTRY POINTS
+These are the interfaces users interact with:
+  - __main__.py: Python entry point. Running `python -m OWASPGuard` launches
+    the CLI.
+  - cli/commands.py: Click-based CLI with the `scan` command and all flags.
+  - api/server.py: FastAPI application exposing REST endpoints on port 8000.
+  - gui/app.py: tkinter-based desktop GUI for interactive use.
+  - gui/enhanced_app.py: Advanced PySide6 GUI with richer UI components.
+
+All entry points eventually create a ScanOrchestrator instance and call
+scan(). This is the single point of truth for scan execution.
+
+TIER 2: APPLICATION LAYER
+  - ScanOrchestrator (core/orchestrator.py): Master controller. Instantiates
+    all 15 scanners, runs the 7 scan phases, coordinates parallel execution.
+  - RuleEngine (core/rule_engine.py): Loads all JSON rule files, compiles
+    regex patterns, exposes rules filtered by language or OWASP category.
+  - OWASPMapper (core/owasp_mapper.py): Maps every finding to its OWASP
+    Top 10 2021 category using the OWASPCategory enum.
+
+TIER 3: SCANNING ENGINE LAYER (15 scanners)
+  1.  PythonScanner (scanners/sast/python_scanner.py)
+  2.  JavaScriptScanner (scanners/sast/js_scanner.py)
+  3.  ComprehensiveScanner (scanners/comprehensive_scanner.py)
+  4.  DependencyParser (scanners/sca/dependency_parser.py)
+  5.  CVEMatcher (scanners/sca/cve_matcher.py)
+  6.  SecretsScanner (scanners/config_scan/secrets_scanner.py)
+  7.  EnvScanner (scanners/config_scan/env_scanner.py)
+  8.  AccessControlScanner (scanners/owasp/access_control.py) — A01
+  9.  CryptoScanner (scanners/owasp/crypto_failures.py) — A02
+  10. InjectionScanner (scanners/owasp/injection.py) — A03
+  11. InsecureDesignScanner (scanners/owasp/insecure_design.py) — A04
+  12. SecurityMisconfigurationScanner (scanners/owasp/security_misconfiguration.py) — A05
+  13. AuthenticationFailuresScanner (scanners/owasp/auth_failures.py) — A07
+  14. DataIntegrityScanner (scanners/owasp/data_integrity.py) — A08
+  15. LoggingFailuresScanner (scanners/owasp/logging_failures.py) — A09
+  16. SSRFScanner (scanners/owasp/ssrf.py) — A10
+  Plus: EntropyScanner, IaCScanner, CICDScanner, TaintAnalysis (optional)
+
+TIER 4: AI VALIDATION LAYER
+  - VulnerabilityClassifier (core/ml_classifier.py): 3-stage waterfall
+    (CodeBERT → LightGBM → heuristic). Adds ml_confidence to each finding.
+  - OllamaVerifier (core/ollama_verifier.py): phi3:mini model per-finding.
+    Adds verdict (TRUE_POSITIVE / FALSE_POSITIVE / UNCERTAIN) + reasoning.
+  - SecurityCouncil (ai-sast-platform/council/): 5-agent adversarial debate
+    for borderline findings.
+  - ExploitabilityEngine (core/exploitability_engine.py): CVSS scoring +
+    PoC generation for confirmed true positives.
+
+TIER 5: OUTPUT LAYER
+  - RiskEngine (core/risk_engine.py): Computes composite risk score.
+  - SeverityScorer (core/severity_scorer.py): Maps findings to 1–100 scale.
+  - json_report.py, pdf_report.py, html_report.py: Generate output reports.
+  - Database (api/db.py): SQLite/PostgreSQL via SQLAlchemy ORM.
+  - FastAPI responses: JWT-authenticated JSON endpoints for frontend.
+
+================================================================================
+SECTION 4: ENTRY POINTS — HOW YOU START A SCAN
+================================================================================
+
+METHOD 1: COMMAND LINE INTERFACE
+The CLI is built with Click (a Python CLI framework). The main command is:
+
+  python -m OWASPGuard scan --path /path/to/repo
+
+Available flags:
+  --path PATH         Local directory or file to scan
+  --github URL        Clone a GitHub repo and scan it
+  --languages LIST    Comma-separated: python,javascript (default: both)
+  --workers N         Number of parallel worker threads (default: cpu_count-1)
+  --output FILE       Output file path for report
+  --format FORMAT     Output format: json, pdf, or html (default: json)
+  --no-council        Disable the 5-agent AI debate (much faster)
+  --no-ml             Disable ML classification (only use rules)
+
+The CLI instantiates ScanOrchestrator with the provided parameters and calls
+scan(), which returns a dictionary of findings and statistics.
+
+METHOD 2: FASTAPI REST SERVER
+Start the server with:
+  python -m uvicorn OWASPGuard.api.server:app --port 8000
+
+Then POST to /scans/local with a JSON body:
+  {"path": "/path/to/repo", "languages": ["python"], "workers": 4}
+
+The server uses FastAPI BackgroundTasks to run the scan asynchronously. The
+scan_id is returned immediately, and the client polls GET /scans/{scan_id}
+for status. All endpoints require a Bearer JWT token (except /auth/signup and
+/auth/login).
+
+METHOD 3: GUI APPLICATIONS
+app.py (tkinter): Lightweight GUI. User provides a path in a text field,
+clicks "Scan", and sees results in a scrollable list. Implemented with
+tkinter's ttk widgets. Runs synchronously in a background thread to avoid
+freezing the UI.
+
+enhanced_app.py (PySide6): Advanced GUI with tabbed views, OWASP category
+filtering, severity color coding, finding detail panels, and report export
+buttons. Uses PySide6's QMainWindow, QTableWidget, and QAbstractItemModel.
+
+================================================================================
+SECTION 5: CORE ENGINE — SCANORCHESTRATOR
+================================================================================
+
+File: core/orchestrator.py
+Class: ScanOrchestrator
+
+CONSTRUCTOR PARAMETERS:
+  project_path (str): Absolute or relative path to the project to scan.
+  languages (List[str]): e.g., ['python', 'javascript']. Default: both.
+  max_workers (int): Thread pool size. Default: 4.
+  use_online_cve (bool): Whether to try online CVE lookups. Default: True.
+
+WHY THESE PARAMETERS EXIST:
+  - project_path feeds directly to FileLoader, which resolves it to an
+    absolute Path and performs os.walk() recursively.
+  - languages controls which scanners are instantiated. If you pass only
+    ['python'], the JS scanner is never created (saves memory).
+  - max_workers is passed to ParallelScanner, which creates a
+    ThreadPoolExecutor with that many threads.
+  - use_online_cve is passed to CVEMatcher. When False, CVEMatcher only
+    uses the local osv.db and never touches the network.
+
+WHAT THE CONSTRUCTOR DOES (in order):
+  1. Stores parameters as instance attributes.
+  2. Creates FileLoader (responsible for file discovery).
+  3. Creates RuleEngine (loads and compiles all 9 JSON rule files).
+  4. Creates OWASPMapper (loads the OWASPCategory enum mapping).
+  5. Creates RiskEngine + SeverityScorer + RemediationFetcher.
+  6. Creates IncrementalScanner for SHA-256 based change detection.
+  7. Creates ParallelScanner for thread-based file scanning.
+  8. Creates PythonScanner and JavaScriptScanner (if applicable language).
+  9. Creates ComprehensiveScanner (covers both languages broadly).
+  10. Creates DependencyParser + CVEMatcher for SCA.
+  11. Creates SecretsScanner + EnvScanner for credential detection.
+  12. Creates all 9 OWASP-specific scanners (A01–A10) in a dict.
+  13. Creates EntropyScanner, CICDScanner, IaCScanner (if available).
+  14. Creates VulnerabilityClassifier (triggers ML model load/train).
+
+IMPORTANT: Each scanner creation is wrapped in a try/except. If a scanner's
+dependency is missing (e.g., lightgbm not installed), it is set to None, and
+the scan continues without that scanner. This is the "graceful degradation"
+philosophy — OWASPGuard always produces results even in degraded environments.
+
+THE SCAN() METHOD — 7 PHASES:
+
+Phase 1: SAST Scanning (_run_sast_scan)
+  - Gets all files from FileLoader.get_files() (a generator — memory efficient)
+  - If incremental scanning is enabled (self.use_incremental = False by
+    default), filters to only changed files using SHA-256 hashes.
+  - Defines a closure scan_single_file(file_path) that:
+    a) Runs ComprehensiveScanner on the file
+    b) Runs PythonScanner or JavaScriptScanner (language-specific)
+    c) Runs TaintAnalysis on .py files
+    d) Runs context pattern analysis
+    e) Runs EntropyScanner for secrets
+    f) Runs all 9 OWASP scanners
+    g) Runs ML classifier on each finding (adds ml_confidence field)
+  - Calls ParallelScanner.scan_files_parallel(files, scan_single_file)
+    which submits all files to a ThreadPoolExecutor simultaneously.
+
+Phase 2: SCA Scanning (_run_sca_scan)
+  - Searches for requirements.txt, package.json, pom.xml, Pipfile,
+    poetry.lock, yarn.lock using project_path.rglob(pattern).
+  - For each manifest: DependencyParser.parse() extracts package names +
+    versions, then CVEMatcher.match() queries osv.db for known CVEs.
+  - SCA findings get owasp_category = 'A06' automatically.
+
+Phase 3: Configuration Scanning (_run_config_scan)
+  - Runs SecretsScanner on ALL files (not just config files) because
+    hardcoded secrets appear in Python source files too.
+  - Runs EnvScanner specifically on files whose names contain '.env',
+    'config', or 'settings'.
+
+Phase 4: Post-Processing (_post_process_findings)
+  - Assigns owasp_category to any finding that lacks one, using keyword
+    matching on the finding's type field.
+  - Calls OWASPMapper.map_finding() on every finding to add the full
+    OWASP category string (e.g., "A03:2021 - Injection").
+  - Ensures every finding has severity_score and remediation fields.
+  - Calls RiskEngine.assess_findings() to add risk_score + risk_level.
+  - DEDUPLICATION: Uses (file_path, line_number, normalized_vuln_type) as
+    a composite key. If two scanners both flag the same line for the same
+    type of issue, only the higher-severity one is kept.
+  - GROUPING: Assigns group_id to related findings (same CVE, same secret
+    type, same code pattern) so the UI can show "Related violations".
+
+Phase 5: CI/CD Scanning (_run_cicd_scan)
+  - CICDScanner.scan_directory() searches for .github/workflows/*.yml,
+    .gitlab-ci.yml, Jenkinsfile, etc.
+  - Detects dangerous patterns: pull_request_target events, unvalidated
+    script injection, hardcoded secrets in env: blocks, unpinned actions.
+
+Phase 6: IaC Scanning (_run_iac_scan)
+  - IaCScanner.scan_directory() searches for *.tf (Terraform), k8s/*.yml,
+    docker-compose.yml, CloudFormation templates.
+  - Detects: public S3 buckets, root containers, overly permissive IAM,
+    missing encryption, wildcard security groups.
+
+Phase 7: AI Verification (_run_ai_verification)
+  - Calls _ensure_ollama_running() to start the Ollama daemon if needed.
+  - If Ollama is available, calls verify_findings_with_ollama(self.findings)
+    which processes up to 100 findings through phi3:mini.
+  - Findings marked FALSE_POSITIVE with confidence >= 0.65 are suppressed
+    (removed from self.findings).
+
+RETURN VALUE:
+  {
+    'findings': [...],     # List of finding dicts
+    'stats': {
+      'files_scanned': N,
+      'findings_count': N,
+      'scan_duration': N.N  # seconds
+    },
+    'categorized': {       # Findings grouped by OWASP category
+      'A03:2021 - Injection': [...],
+      ...
+    }
+  }
+
+================================================================================
+SECTION 6: FILE DISCOVERY — FILELOADER
+================================================================================
+
+File: core/file_loader.py
+Class: FileLoader
+
+PURPOSE: Safely enumerate all files in a project that should be scanned,
+applying size limits, binary detection, and extension filtering.
+
+KEY CONSTANT: MAX_FILE_SIZE = 10 * 1024 * 1024 (10 MB)
+WHY 10MB: Files larger than 10MB are almost certainly generated (minified JS,
+compiled outputs, dataset CSVs) rather than hand-written source code.
+Scanning them wastes time and produces misleading results.
+
+CONSTRUCTOR:
+  __init__(project_path: str, languages: List[str])
+  - Resolves project_path to an absolute Path using Path.resolve()
+  - Calls get_allowed_extensions(languages) to determine which file
+    extensions to include based on the language list.
+
+get_files() METHOD:
+  - If project_path is a single file: yields it directly (after scannable check).
+  - If project_path is a directory: uses os.walk() with the dirs[:] filter
+    trick to skip ignored directories IN-PLACE (so os.walk doesn't recurse
+    into them).
+  - WHY os.walk() not rglob(): os.walk() allows modifying dirs[:] to prune
+    directories, which rglob does not. This prevents scanning node_modules,
+    .git, .venv, __pycache__, dist, build directories.
+  - Yields Path objects (not strings). Callers receive a generator, so files
+    are processed one at a time without loading all paths into memory first.
+
+_is_scannable() METHOD (private):
+  Checks three conditions:
+  1. File size: stat().st_size <= MAX_FILE_SIZE. If stat() fails (permissions
+     error), returns False (silently skips).
+  2. Binary detection: calls is_binary_file() from utils/file_filters.py.
+     This reads the first 8192 bytes and checks for null bytes — a reliable
+     heuristic for binary files.
+  3. Extension: checks against allowed_extensions set, which includes
+     .py, .pyw for Python; .js, .jsx, .ts, .tsx for JavaScript.
+  4. Special config files: requirements.txt, package.json, .env, etc. are
+     always included regardless of extension check.
+
+read_file_lines() METHOD:
+  - Generator that yields individual lines.
+  - Opens with encoding='utf-8', errors='ignore' — silently skips bytes that
+    aren't valid UTF-8. This handles files with mixed encoding gracefully.
+  - WHY GENERATOR: Memory-efficient for large files, ensures we never load
+    a 10MB file into RAM all at once.
+
+================================================================================
+SECTION 7: RULE ENGINE — HOW RULES ARE DEFINED AND APPLIED
+================================================================================
+
+File: core/rule_engine.py
+Classes: Rule (dataclass), RuleEngine
+
+THE RULE DATACLASS:
+  @dataclass
+  class Rule:
+      id: str                          # e.g., "A03-SQLI-001"
+      language: str                    # "python", "javascript", or "any"
+      pattern: str                     # Regex pattern string
+      severity: str                    # "CRITICAL", "HIGH", "MEDIUM", "LOW"
+      owasp_category: str              # "A03"
+      description: str                 # Human-readable what it detects
+      recommendation: str              # How to fix it
+      pattern_type: str = "regex"      # "regex", "ast", or "file_pattern"
+      file_pattern: Optional[str]      # File name filter (e.g., ".env")
+      compiled_pattern: Optional[re.Pattern]  # Auto-compiled in __post_init__
+
+WHY A DATACLASS: dataclasses automatically generate __init__, __repr__, and
+__eq__ based on the field definitions. The compiled_pattern field is populated
+in __post_init__ — patterns are compiled ONCE when the rule is loaded, not on
+every match. This is a significant performance optimisation: re.compile() is
+expensive for complex patterns.
+
+RULE ID CONVENTION (A03-SQLI-001):
+  - "A03": OWASP Top 10 2021 category code
+  - "SQLI": Short vulnerability type abbreviation
+  - "001": Sequential number within that type
+  This makes it easy to trace a finding back to its rule definition.
+
+RULEENGINE CLASS:
+  __init__(rules_dir: str = "rules")
+  - Resolves the rules directory. If the given path doesn't exist, falls
+    back to the directory relative to the engine file itself. This makes
+    the tool work regardless of current working directory.
+  - Calls _load_rules() immediately.
+
+_load_rules():
+  Loads rules from 9 JSON files in this order:
+    injection.json        → A03 (SQL, command, XSS, SSTI, XXE)
+    crypto_failures.json  → A02 (weak hashes, hardcoded secrets)
+    access_control.json   → A01 (missing auth, path traversal, IDOR)
+    misconfiguration.json → A05 (DEBUG=True, CORS, missing headers)
+    ssrf.json             → A10 (unsafe HTTP requests)
+    auth_failures.json    → A07 (JWT bypass, weak passwords)
+    logging_failures.json → A09 (logging sensitive data, missing logging)
+    insecure_design.json  → A04 (missing validation, race conditions)
+    data_integrity.json   → A08 (pickle.loads, yaml.load, deserialization)
+
+JSON RULE FORMAT:
+  Rules can be either a top-level array or wrapped in {"rules": [...]}.
+  Each rule object:
+  {
+    "id": "A03-SQLI-001",
+    "language": "python",
+    "pattern": "execute\\s*\\([^)]*['\"]\\s*\\+",
+    "severity": "HIGH",
+    "owasp": "A03",
+    "description": "SQL injection via string concatenation in execute()",
+    "recommendation": "Use parameterized queries with placeholders",
+    "pattern_type": "regex",
+    "file_pattern": null
+  }
+
+match_rule() METHOD:
+  Takes a Rule, file content (string), and file path.
+  - For regex rules: iterates line-by-line, applies compiled_pattern.finditer()
+    to each line. Returns one finding dict per match.
+  - For file_pattern rules: checks if file_pattern string is in file_path.name,
+    then checks if the content regex matches ANYWHERE in the file (not per-line).
+    Used for things like "if .env file contains a real secret value".
+
+FINDING DICT STRUCTURE (returned by match_rule):
+  {
+    'rule_id': 'A03-SQLI-001',
+    'line_number': 42,
+    'line_content': 'cursor.execute("SELECT * FROM users WHERE id=" + uid)',
+    'match': 'execute( ... +',          # The actual matched text
+    'file_path': '/path/to/file.py',
+    'severity': 'HIGH',
+    'owasp_category': 'A03',
+    'description': 'SQL injection...',
+    'recommendation': 'Use parameterized queries...'
+  }
+
+================================================================================
+SECTION 8: OWASP MAPPER — CATEGORISING EVERY FINDING
+================================================================================
+
+File: core/owasp_mapper.py
+Classes: OWASPCategory (Enum), OWASPMapper
+
+OWASPCategory ENUM:
+  All 10 OWASP Top 10 2021 categories as Python enum members:
+  A01_BROKEN_ACCESS_CONTROL   = "A01:2021 - Broken Access Control"
+  A02_CRYPTOGRAPHIC_FAILURES  = "A02:2021 - Cryptographic Failures"
+  A03_INJECTION               = "A03:2021 - Injection"
+  A04_INSECURE_DESIGN         = "A04:2021 - Insecure Design"
+  A05_SECURITY_MISCONFIGURATION = "A05:2021 - Security Misconfiguration"
+  A06_VULNERABLE_COMPONENTS   = "A06:2021 - Vulnerable and Outdated Components"
+  A07_AUTHENTICATION_FAILURES = "A07:2021 - Identification and Authentication Failures"
+  A08_DATA_INTEGRITY_FAILURES = "A08:2021 - Software and Data Integrity Failures"
+  A09_LOGGING_FAILURES        = "A09:2021 - Security Logging and Monitoring Failures"
+  A10_SSRF                    = "A10:2021 - Server-Side Request Forgery (SSRF)"
+
+WHY AN ENUM: Enums prevent typos and provide IDE autocompletion. They also
+make it easy to iterate all categories in tests.
+
+CATEGORY_MAP dict maps short codes ('A01', 'A02'...) to OWASPCategory enum.
+
+map_finding() METHOD:
+  Reads finding['owasp_category'] (e.g., "A03" or "A03-INJECTION").
+  Takes the first 3 characters as the code prefix.
+  Sets finding['owasp_category_full'] to the full enum value string.
+  Sets finding['owasp_code'] to the short code.
+  Returns the enriched finding dict.
+
+WHY THIS ENRICHMENT MATTERS: Different scanners set owasp_category to
+different formats. The mapper normalises them all to the same format so the
+UI and reports can group findings consistently.
+
+categorize_findings() METHOD:
+  Takes a list of findings, calls map_finding() on each, then groups them
+  into a dict keyed by owasp_category_full. Used by the Orchestrator's
+  return value and by the API's vulnerability list endpoint.
+
+================================================================================
+SECTION 9: SAST SCANNERS — PYTHON AND JAVASCRIPT
+================================================================================
+
+File: scanners/sast/python_scanner.py
+Class: PythonScanner
+
+PythonScanner uses TWO complementary approaches simultaneously:
+
+APPROACH 1: AST PARSING
+  Python's built-in `ast` module parses source code into an Abstract Syntax
+  Tree — a tree representation of the code's structure. This is fundamentally
+  different from regex because:
+  - Regex sees text. AST sees structure.
+  - Regex can't tell if os.system() is called with user input or a literal.
+  - AST parsing visits ast.Call nodes, checks if the function is os.system,
+    then traces whether the argument comes from a tainted source.
+
+  The scanner subclasses ast.NodeVisitor and overrides:
+    visit_Call(node): Inspects function calls. Checks if call.func.id or
+      call.func.attr matches dangerous functions (execute, os.system, eval,
+      pickle.loads, yaml.load, etc.).
+    visit_Import(node): Tracks which dangerous modules are imported.
+    visit_Assign(node): Tracks taint — if a variable is assigned from
+      request.args or sys.argv, it becomes a tainted variable.
+
+APPROACH 2: RULE-BASED REGEX
+  Also applies every rule from RuleEngine that has language="python" or
+  language="any". This catches patterns that are hard to detect via AST
+  (like hardcoded string secrets in assignment statements).
+
+FINDINGS EMITTED BY PYTHON SCANNER:
+  - sql_injection (string concatenation in .execute() calls)
+  - command_injection (os.system, subprocess with shell=True, eval, exec)
+  - path_traversal (open() with user-supplied path)
+  - xss (render_template_string with user input)
+  - hardcoded_secret (API keys, passwords as string literals)
+  - insecure_deserialization (pickle.loads, yaml.load without safe_load)
+  - weak_crypto (hashlib.md5, hashlib.sha1 for passwords)
+
+File: scanners/sast/js_scanner.py
+Class: JavaScriptScanner
+
+JavaScript cannot be parsed with Python's ast module. Instead, the JS scanner
+uses sophisticated regex patterns calibrated to JavaScript syntax:
+  - DOM XSS: innerHTML, document.write, dangerouslySetInnerHTML, outerHTML
+  - eval/exec: eval(), Function() constructor, setTimeout/setInterval(string)
+  - Prototype pollution: obj[key] = value where key is from user input
+  - CORS misconfiguration: res.header('Access-Control-Allow-Origin', '*')
+  - Hardcoded JWT secrets: jwt.sign(payload, 'hardcoded_string')
+  - SQL injection in Node.js: db.query("SELECT..." + userInput)
+
+The JS scanner also applies all rules from RuleEngine with language="javascript"
+or language="any". Each match is enriched with the surrounding lines for
+context before ML classification.
+
+================================================================================
+SECTION 10: OWASP-SPECIFIC SCANNERS (A01–A10)
+================================================================================
+
+All 9 dedicated OWASP scanners follow the same API:
+  scanner.scan_file(file_path: Path) -> List[Dict]
+
+They each implement detection algorithms specific to their OWASP category,
+catching vulnerability patterns that general SAST scanners might miss.
+
+A01 — BROKEN ACCESS CONTROL (access_control.py)
+  What it detects:
+  - Flask routes decorated without @login_required or @auth_required
+  - Django views that don't call request.user.is_authenticated
+  - Direct object reference: user_id = request.args.get('user_id') used to
+    query another user's data without ownership check
+  - Path traversal: open(base_dir + '/' + user_input) without validation
+  - Missing CSRF tokens: POST routes without @csrf_protect
+  - IDOR patterns: GET /api/document/{id} with no ownership verification
+  Why separate scanner: The general SAST scanner catches some of these, but
+  the A01 scanner uses domain-specific patterns. For example, it knows that
+  Flask's @app.route('/profile') without a @login_required decorator above it
+  is a Broken Access Control finding — not just a generic "missing something".
+
+A02 — CRYPTOGRAPHIC FAILURES (crypto_failures.py)
+  What it detects:
+  - hashlib.md5(), hashlib.sha1() used for password hashing (weak algorithms)
+  - DES, RC4 cipher usage (broken symmetric encryption)
+  - random.randint(), random.choice() for security tokens (not cryptographically
+    secure — use secrets.token_urlsafe() instead)
+  - Hardcoded secrets with entropy analysis: strings assigned to variables
+    named secret_key, api_key, password, token, JWT_SECRET with high character
+    diversity are flagged as hardcoded credentials
+  - SSL verification disabled: requests.get(url, verify=False) — this enables
+    man-in-the-middle attacks by not validating the server's certificate
+
+A03 — INJECTION (injection.py)
+  This is the richest scanner. Detects:
+  SQL Injection:
+    - String concatenation in cursor.execute(): execute("SELECT..." + var)
+    - f-string formatting: execute(f"SELECT... {user_id}")
+    - % formatting: execute("SELECT... %s" % value)  — NOTE: %s IS safe when
+      used as cursor.execute("...", (value,)) but NOT when % used directly
+    - Raw SQL with ORM: session.execute(text(query_string)) without binding
+  Command Injection:
+    - os.system(string_with_user_input)
+    - subprocess.call/run/Popen with shell=True and user input
+    - eval() or exec() with any non-literal argument
+  XSS (in server-side templates):
+    - render_template_string("<h1>" + user_input + "</h1>")
+    - Jinja2 markup bypass: Markup(user_content)
+  NoSQL Injection:
+    - MongoDB: collection.find({"$where": user_input})
+  SSTI (Server-Side Template Injection):
+    - render_template_string(user_supplied_template)
+  XXE (XML External Entity):
+    - etree.parse() without defusedxml
+    - lxml.etree with resolve_entities=True
+
+A04 — INSECURE DESIGN (insecure_design.py)
+  What it detects:
+  - Missing input length validation on string fields
+  - Business logic: unlimited password retry without lockout
+  - Time-of-check/Time-of-use (TOCTOU) race conditions
+  - Client-side only validation reliance (form validation without server check)
+  - Missing rate limiting (no throttle/ratelimit decorator on login endpoints)
+
+A05 — SECURITY MISCONFIGURATION (security_misconfiguration.py)
+  What it detects:
+  - DEBUG = True in Django/Flask settings files
+  - CORS wildcard: CORS(app, origins="*") exposes API to any website
+  - Missing security headers: no Content-Security-Policy, X-Frame-Options,
+    X-Content-Type-Options in HTTP response headers
+  - Default credentials: password = "admin" or password = "password123"
+  - Verbose error messages: returning stack traces to HTTP clients
+  - Development server in production: Flask's app.run(debug=True)
+
+A07 — AUTHENTICATION FAILURES (auth_failures.py)
+  What it detects:
+  - JWT verification disabled: jwt.decode(token, options={"verify_signature": False})
+  - Predictable session tokens: session_id = str(user_id) + ":" + timestamp
+  - Credentials in URLs: db://username:password@host/db
+  - Passwords in logs: logger.info(f"Login: {username} / {password}")
+  - Broken auth flow: if token: login_user(user) without actually validating token
+  - Missing MFA enforcement on sensitive endpoints
+
+A08 — DATA INTEGRITY FAILURES (data_integrity.py)
+  What it detects:
+  - pickle.loads(untrusted_data): Allows arbitrary code execution because
+    pickle deserialises Python objects including any __reduce__ method
+  - yaml.load(content) without yaml.safe_load(): The unsafe yaml.load()
+    can instantiate arbitrary Python objects via YAML tags
+  - jsonpickle.decode(): Same risk as pickle
+  - marshal.loads(): Low-level Python serialisation, equally dangerous
+  - Missing HMAC verification on signed data
+
+A09 — LOGGING FAILURES (logging_failures.py)
+  What it detects:
+  - Logging sensitive data: logger.info(f"User token: {token}")
+  - Missing logging on security events: delete_user() with no audit log
+  - Log injection: logging user-supplied strings without sanitisation
+  - No log rotation (open("audit.log", "a") with no size management)
+
+A10 — SSRF (ssrf.py)
+  What it detects:
+  - requests.get(user_supplied_url): Attacker controls the URL, can probe
+    internal services (192.168.x.x), metadata services (169.254.169.254),
+    or localhost endpoints
+  - urllib.request.urlopen(user_input): Same SSRF risk
+  - httpx.get(), httpx.post() with user input
+  - Missing allowlist: no validation that the URL's hostname is in a
+    whitelist of approved domains
+  - Cloud metadata access: requests to 169.254.169.254/latest/meta-data/
+    IAM role credentials can be stolen this way
+
+================================================================================
+SECTION 11: SOFTWARE COMPOSITION ANALYSIS (SCA)
+================================================================================
+
+Files: scanners/sca/dependency_parser.py, scanners/sca/cve_matcher.py,
+       scanners/sca/osv_database.py, scanners/sca/version_matcher.py
+
+STEP 1: DEPENDENCY PARSING (dependency_parser.py)
+  DependencyParser.parse(dep_path) handles multiple manifest formats:
+
+  requirements.txt (Python pip):
+    Lines like "flask==2.0.1" or "requests>=2.25.0" are parsed with regex.
+    The parser extracts the package name and version constraint.
+    Special handling for: git+ URLs (extract package name from the URL),
+    -r recursive includes, comment lines (stripped), extras like [security].
+
+  package.json (Node.js npm/yarn):
+    JSON parsed with json.load(). The "dependencies" and "devDependencies"
+    sections are enumerated. npm versions like "^2.0.1", "~1.2.3", "*" are
+    normalised. The caret (^) means "compatible with", tilde (~) means
+    "approximately equal to". OWASPGuard resolves these to exact versions for
+    CVE matching using the installed version from node_modules if present.
+
+  pom.xml (Java Maven):
+    XML parsed with xml.etree.ElementTree. XPath queries find
+    <dependency><groupId>...</groupId><artifactId>...</artifactId><version>
+    </version></dependency> blocks. Both groupId:artifactId is the unique key.
+
+  Returns: List[Dict] where each dict has {package, version, ecosystem}.
+
+STEP 2: CVE MATCHING (cve_matcher.py + osv_database.py)
+  The local database is osv.db — a 295MB SQLite file stored at
+  scanners/sca/osv.db (and also in the OWASPGuard/ subdirectory).
+
+  The OSV (Open Source Vulnerabilities) database is maintained by Google
+  and contains advisories for Python (PyPI), JavaScript (npm), Java (Maven),
+  Go (Go), and more. It's updated periodically and can be refreshed offline.
+
+  SCHEMA: The osv.db has a table structure:
+    vulnerabilities(id, package, version_range, severity, description, cve_id,
+                    fixed_version, ecosystem)
+
+  CVEMatcher.match(dependencies) PROCESS:
+    For each package in the dependency list:
+    1. Queries osv.db: SELECT * FROM vulnerabilities WHERE package = ?
+    2. Gets all known vulnerable ranges for that package.
+    3. Calls version_matcher.py to check if the installed version falls
+       within ANY of those vulnerable ranges.
+    4. If yes, creates a finding with severity from the advisory, plus
+       the CVE ID, affected version range, and fixed_version.
+
+  VERSION MATCHING (version_matcher.py):
+    Uses semantic versioning comparison. Handles:
+    - Exact: ==2.0.1 (only this exact version)
+    - Range: >=1.0.0,<2.0.0 (any version between 1.0.0 and 2.0.0 exclusive)
+    - Wildcard: 2.*
+    - GitHub commit hashes (special case — flagged as "unknown version")
+    The comparison converts version strings to tuples of integers for reliable
+    comparison, handling pre-release suffixes (alpha, beta, rc, dev) correctly.
+
+WHY LOCAL DATABASE INSTEAD OF ONLINE:
+  Online CVE APIs (NVD, OSV.dev API, Snyk Advisory) require internet and
+  have rate limits. A 295MB SQLite file provides sub-millisecond query time
+  and works on aircraft or air-gapped networks. The database is indexed on
+  (package, ecosystem) for fast lookup.
+
+================================================================================
+SECTION 12: SECRETS AND CONFIGURATION SCANNING
+================================================================================
+
+File: scanners/config_scan/secrets_scanner.py
+Class: SecretsScanner
+
+Scans ALL files (not just config files) for hardcoded credentials and secrets.
+
+DETECTION METHOD 1: REGEX PATTERNS
+  Five categories of patterns with compiled regexes:
+
+  Category 1: AWS Credentials
+    Pattern: r'AKIA[0-9A-Z]{16}' — AWS Access Key IDs always start with AKIA
+    and are exactly 20 characters. This is a high-precision pattern.
+
+  Category 2: Generic API Keys
+    Pattern looks for assignments like:
+    api_key = "a8f9d2..."  (variable name + quoted string of sufficient length)
+    Requires the variable name to contain: key, secret, token, password,
+    api_, auth, credential, access
+
+  Category 3: Private Keys
+    Pattern: r'-----BEGIN (RSA|EC|DSA|OPENSSH) PRIVATE KEY-----'
+    These are PEM-encoded private keys. Finding one in source code is
+    always a critical finding — private keys should NEVER be in the repo.
+
+  Category 4: Database Connection Strings
+    Pattern: r'(postgresql|mysql|mongodb|redis)://[\w\-]+:[\w\-]+@'
+    Captures connection strings with embedded credentials.
+
+  Category 5: JWT Secrets
+    Looks for: JWT_SECRET, SECRET_KEY, JWT_SIGNING_KEY assigned to string
+    literals rather than os.environ.get().
+
+DETECTION METHOD 2: SHANNON ENTROPY
+  Every string literal is also passed through an entropy check. See Section 15
+  for full details on the entropy calculation.
+
+FALSE POSITIVE REDUCTION IN SECRETS SCANNER:
+  The scanner has multiple pre-filters to reduce noise:
+  1. Skip comment lines (starting with #, //, /*, /**, """, ''').
+  2. Skip files ending in .example, .sample, .test.js — these are templates.
+  3. Skip lines containing: os.environ, os.getenv, process.env, config.get.
+     These are safe patterns — the "secret" is read from the environment, not
+     hardcoded.
+  4. Skip exact placeholder values: 'changeme', 'your_key_here', 'xxx',
+     'replace_me', 'placeholder'. These appear in documentation.
+
+File: scanners/config_scan/env_scanner.py
+Class: EnvScanner
+
+Specifically targets .env, config.py, settings.py files.
+Detects:
+  - Real values (not placeholders) assigned to sensitive variable names
+  - Missing variables that SHOULD be present (e.g., no SECRET_KEY defined)
+  - Default values: DEBUG=True, ALLOWED_HOSTS=['*']
+
+================================================================================
+SECTION 13: IaC AND CI/CD SCANNING
+================================================================================
+
+File: scanners/iac_scanner.py
+Class: IaCScanner
+
+Infrastructure-as-Code scanning covers:
+
+TERRAFORM (.tf files):
+  - Public S3 buckets: aws_s3_bucket with acl = "public-read" or "public"
+  - Security groups allowing 0.0.0.0/0 inbound on sensitive ports (22, 3389)
+  - Missing encryption: aws_ebs_volume without encrypted = true
+  - Hardcoded credentials in resource definitions
+  - Missing logging: aws_cloudtrail or aws_config not enabled
+
+KUBERNETES (.yml files with kind: Deployment/Pod):
+  - Containers running as root: securityContext.runAsNonRoot not set to true
+  - Privileged containers: securityContext.privileged = true
+  - Missing resource limits (allows container to consume all node resources)
+  - Host network/PID namespace access
+
+DOCKER COMPOSE (docker-compose.yml):
+  - Volumes mounting host paths with dangerous permissions
+  - Running as root user
+  - Exposing all ports to the host: "0.0.0.0:80:80"
+
+CLOUDFORMATION (template.yaml with AWSTemplateFormatVersion):
+  - PubliclyAccessible: true on RDS instances
+  - Security groups with unrestricted ingress
+  - S3 buckets without versioning or MFA delete
+
+File: scanners/cicd_scanner.py
+Class: CICDScanner
+
+CI/CD scanning targets:
+
+GITHUB ACTIONS (.github/workflows/*.yml):
+  - pull_request_target event with checkout of PR code: This is dangerous
+    because pull_request_target runs with write permissions but can check out
+    untrusted PR code, allowing attackers to steal secrets.
+  - Script injection: ${{ github.event.issue.title }} used directly in run:
+    shell commands — an attacker can create an issue with a malicious title
+    that executes arbitrary commands in the workflow.
+  - Unpinned action versions: uses: actions/checkout@v3 (should use SHA hash)
+  - Secrets in environment: env: { API_KEY: "hardcoded_value" }
+
+GITLAB CI (.gitlab-ci.yml):
+  - Privileged Docker runners
+  - Missing artifact expiry
+  - Secrets in script blocks
+
+================================================================================
+SECTION 14: TAINT ANALYSIS ENGINE
+================================================================================
+
+File: scanners/taint_analysis.py
+Function: run_taint_analysis(file_path: Path) -> List[Dict]
+
+Taint analysis tracks the flow of user-controlled data from SOURCES to SINKS
+through a Python source file, identifying paths where untrusted input reaches
+a dangerous operation without sanitisation.
+
+SOURCE PATTERNS (what creates tainted data):
+  - request.args.get(...)     → Flask GET parameters
+  - request.form.get(...)     → Flask POST form data
+  - request.json              → Flask JSON body
+  - request.headers.get(...)  → HTTP headers (can be manipulated)
+  - sys.argv[...]             → Command-line arguments
+  - os.getenv(...)            → Environment variables (in some contexts)
+  - input(...)                → stdin (for CLI tools)
+
+TAINT PROPAGATION:
+  When tainted data is assigned to a variable, that variable becomes tainted.
+  When a tainted variable is passed to a function, its return value may also
+  be tainted. The analysis tracks this through:
+    - Direct assignment: user_id = request.args.get('id')
+    - Concatenation: query = "SELECT..." + user_id  ← still tainted
+    - f-strings: query = f"SELECT...{user_id}"  ← still tainted
+    - Method calls: cleaned = user_id.strip()  ← may still be tainted
+
+SANITISER FUNCTIONS (clear the taint):
+  - escape(x), html.escape(x), markupsafe.escape(x)  → XSS safe
+  - shlex.quote(x)                                    → command injection safe
+  - cursor.execute(query, (x,))  ← using params tuple  → SQL injection safe
+  - re.sub('[^a-zA-Z0-9]', '', x)                     → restricts characters
+  - int(x), float(x)              → type coercion (limited safety for SQL)
+  - os.path.basename(x), os.path.realpath(x)           → path traversal safe
+
+SINK PATTERNS (what uses tainted data dangerously):
+  - cursor.execute(<tainted>)     → SQL injection
+  - os.system(<tainted>)         → command injection
+  - subprocess.*(<tainted>, shell=True) → command injection
+  - eval(<tainted>)              → code execution
+  - render_template_string(<tainted>) → XSS/SSTI
+  - open(<tainted>)              → path traversal
+  - requests.get(<tainted>)      → SSRF
+  - pickle.loads(<tainted>)      → insecure deserialization
+
+When tainted data reaches a sink without passing through a sanitiser,
+a finding is emitted with detailed information: source line, sink line,
+the variable name that carried the taint, and whether any sanitisation
+was attempted (incomplete).
+
+================================================================================
+SECTION 15: ENTROPY SCANNER — FINDING SECRETS WITH MATH
+================================================================================
+
+File: scanners/entropy_scanner.py
+Class: EntropyScanner
+
+Hardcoded secrets like API keys are fundamentally high-entropy strings —
+they contain many different characters in an unpredictable distribution.
+The Shannon entropy formula quantifies this unpredictability.
+
+SHANNON ENTROPY FORMULA:
+  H = -Σ p(x) * log₂(p(x))
+
+  Where:
+  - H = entropy in bits per character
+  - Σ = sum over all unique characters in the string
+  - p(x) = probability of character x = (count of x) / (total characters)
+  - log₂ = logarithm base 2
+
+  Example:
+  "aaaaaa" → p('a') = 1.0, H = -(1.0 * log₂(1.0)) = 0 bits (no entropy)
+  "abcdef" → p(each) = 1/6, H = -(6 * 1/6 * log₂(1/6)) ≈ 2.58 bits
+  "wJalrXUtnFEMI/K7MDENGbPxRfiCYEXAMPLEKEY" → H ≈ 5.1 bits (high entropy!)
+
+THRESHOLDS USED:
+  H >= 4.5 bits/char + length >= 16 chars + in a sensitive variable → SECRET
+  H >= 4.0 bits/char + length >= 20 chars → PROBABLE SECRET
+
+WHY THIS WORKS:
+  Real English text has entropy of ~4.0 bits per character. Code identifiers
+  and comments have ~3.5 bits. But random API keys, AWS secrets, JWT secrets,
+  and cryptographic keys have entropy of 5.0–6.0 bits because they are designed
+  to be maximally unpredictable.
+
+FALSE POSITIVE REDUCTION:
+  High entropy alone is not sufficient. The scanner also requires:
+  1. The string appears in an assignment context (variable = "high_entropy")
+  2. The variable name contains a sensitive keyword
+  3. The string is not obviously a hash output (hex-only patterns are common
+     in legitimate code as computed hashes)
+  4. The file is not .env.example or a test fixture
+  5. The entire line doesn't contain os.environ or settings.SECRET_KEY
+     (these suggest the secret is loaded from environment, not hardcoded)
+
+================================================================================
+SECTION 16: THE ML WATERFALL CLASSIFIER — THREE STAGES
+================================================================================
+
+File: core/ml_classifier.py
+Class: VulnerabilityClassifier
+
+The ML waterfall is the core innovation in OWASPGuard's false positive
+reduction pipeline. It uses three models in order of preference:
+
+WATERFALL LOGIC:
+  Step 1: Try HF CodeBERT. If ready AND confidence >= 0.5, use its verdict.
+  Step 2: If CodeBERT not available or low confidence, try specialist
+          LightGBM model for the specific vulnerability type.
+  Step 3: If specialist not available, try general LightGBM model.
+  Step 4: If LightGBM not available, use rule-based heuristic fallback.
+
+METHOD predict(code_snippet: str, context: Dict) -> (bool, float):
+  Returns (is_vulnerable, confidence_score_0_to_1)
+
+The confidence score is crucial because it determines routing:
+  > 0.85 → Keep as TRUE POSITIVE (high confidence)
+  0.40–0.80 → Send to SecurityCouncil for debate (uncertain)
+  < 0.30 → Suppress as FALSE POSITIVE
+
+================================================================================
+SECTION 17: STAGE 1 — HUGGINGFACE CODEBERT
+================================================================================
+
+File: core/hf_vuln_classifier.py
+Class: HfVulnerabilityClassifier
+
+MODEL WATERFALL (tried in order until one loads):
+  1. mrm8488/codebert-base-finetuned-detect-insecure-code
+     This is a CodeBERT model fine-tuned specifically on Python and JavaScript
+     insecure code detection. It's the primary model for OWASPGuard because
+     it was trained on a dataset of real-world security vulnerabilities
+     (the CodeXGLUE benchmark and additional CVE examples).
+
+  2. mahdin70/unixcoder-code-vulnerability-detector
+     UniXcoder fine-tuned on the Devign dataset (C/C++ vulnerability detection).
+     Used as a fallback cross-language signal even though it was trained on C.
+
+  3. mahdin70/codebert-devign-code-vulnerability-detector
+     CodeBERT on the Devign dataset. Final fallback.
+
+HOW IT WORKS:
+  1. The tokenizer converts the code snippet to token IDs.
+  2. Truncation at max_length=512 tokens (about 350 lines of code).
+  3. Input is padded to 512 tokens.
+  4. The model processes the token sequence through 12 transformer layers.
+  5. The [CLS] token's representation is fed to a linear classification head.
+  6. Softmax produces two probabilities: [safe_prob, vulnerable_prob].
+  7. vulnerable_prob is returned as the confidence score.
+
+WHY CODEBERT SPECIFICALLY:
+  Standard BERT is trained on English text and doesn't understand code syntax.
+  CodeBERT was pre-trained on 6 programming languages using Masked Language
+  Modeling on code, then fine-tuned on vulnerability detection. It understands
+  that cursor.execute() + string_concat is semantically different from
+  cursor.execute() + parameter_tuple even when the regex looks similar.
+
+is_ready PROPERTY:
+  Returns True only if BOTH tokenizer and model are successfully loaded.
+  This allows graceful fallback — if HF models fail to load (e.g., no
+  internet for initial download, or insufficient RAM), the classifier
+  proceeds to LightGBM without crashing.
+
+INFERENCE: Runs with torch.no_grad() for memory efficiency (no gradient
+computation needed during inference, only during training).
+
+================================================================================
+SECTION 18: STAGE 2 — LIGHTGBM WITH 55 FEATURES
+================================================================================
+
+File: core/ml_classifier.py (VulnerabilityClassifier + TrainingDataGenerator)
+
+LightGBM is a gradient-boosting decision tree framework by Microsoft.
+It's extremely fast for tabular data and works well with the 55 engineered
+features OWASPGuard extracts from each code snippet.
+
+WHY LIGHTGBM INSTEAD OF RANDOM FOREST OR XGBoost:
+  - LightGBM uses leaf-wise tree growth (not level-wise like XGBoost), which
+    converges faster and achieves better accuracy for the same compute.
+  - Histogram-based algorithm is 20x faster than exact greedy algorithms.
+  - Handles class imbalance well (important: vulnerable code is rare in
+    practice, so ~80% of training examples should be "safe" code).
+  - Inference is about 1ms per prediction — critical for scanning large repos.
+
+THE 55 FEATURES (extracted by extract_features):
+
+GROUP 1: CODE METRICS (15 features)
+  1.  Total character count of the code snippet
+  2.  Number of lines
+  3.  Mean line length
+  4.  Maximum line length
+  5.  Number of 4-space indentation blocks (nesting proxy)
+  6.  Count of 'if ' keywords (branching complexity)
+  7.  Count of 'for ' keywords
+  8.  Count of 'while ' keywords
+  9.  Count of 'def ' keywords (function count)
+  10. Count of 'class ' keywords
+  11. Count of 'import ' keywords
+  12. Count of 'try:' keywords (error handling)
+  13. Count of 'except' keywords
+  14. Vocabulary size (number of unique tokens in the snippet)
+  15. Cyclomatic complexity estimate (1 + if + elif + while + for + and + or)
+
+GROUP 2: VULNERABILITY PATTERNS (25 features)
+  SQL INJECTION SIGNALS:
+  16. Has execute( call: bool (1 or 0)
+  17. Has executemany( call: bool
+  18. Has string formatting in SQL context (+ operator, f-string, .format)
+  19. Has parameterized query symbols (?, %s, :name): bool — SAFE SIGNAL
+  COMMAND INJECTION:
+  20. Has os.system, os.popen, or subprocess: bool
+  21. Has shell=True: bool (HIGH RISK — passed to subprocess)
+  22. Has eval( or exec(: bool
+  23. Has Popen, check_output, or check_call: bool
+  XSS:
+  24. Has innerHTML: bool
+  25. Has document.write: bool
+  26. Has render_template_string: bool
+  27. Has dangerouslySetInnerHTML: bool
+  PATH TRAVERSAL:
+  28. Has open( call: bool
+  29. Has '..' (parent directory traversal): bool
+  30. Has send_file or send_from_directory: bool
+  SSRF:
+  31. Has requests. method call: bool
+  32. Has urllib: bool
+  DESERIALIZATION:
+  33. Has pickle: bool
+  34. Has yaml.load( without safe_load: bool
+  35. Has marshal.loads or jsonpickle: bool
+  CRYPTO/AUTH:
+  36. Has md5, sha1, des, or rc4 (case-insensitive): bool
+  37. Has password = 'literal' or secret = 'literal': bool
+  38. Has JWT_SECRET or SECRET_KEY = 'literal': bool
+  LOGGING:
+  39. Has log.*password, log.*token, log.*secret pattern: bool
+  CSRF:
+  40. Has csrf_exempt or @csrf_exempt: bool
+
+GROUP 3: CONTEXT AND SAFETY SIGNALS (15 features)
+  41. Has request., input(, or sys.argv (user input present): bool
+  42. Has request.GET or request.POST: bool
+  43. Has request.args or request.form: bool
+  44. Has request.json or request.data: bool
+  45. Has escape(, sanitize, validate, bleach, or markupsafe: bool — SAFE
+  46. Has shlex.quote or shlex.split: bool — command injection safe
+  47. Has os.path.normpath, os.path.abspath, or realpath: bool — path safe
+  48. Has login_required or authenticate(: bool — auth present, SAFE
+  49. Has hashlib.sha256, bcrypt, argon2, or pbkdf2: bool — strong crypto SAFE
+  50. Has 'password' anywhere (context keyword): bool
+  51. Has 'secret' anywhere: bool
+  52. Has 'token' anywhere: bool
+  53. Has 'api_key' anywhere: bool
+  54. Has 'django' anywhere (framework context): bool
+  55. Has 'flask' anywhere: bool
+
+WHY THESE FEATURES WORK:
+  Feature 19 (parameterized query) and Feature 16 (execute call) together
+  create a nuanced signal. If execute() exists (FEature 16=1) but parameterized
+  syntax is also present (Feature 19=1), LightGBM has learned this combination
+  means SAFE. But if execute() exists without parameterized syntax AND with
+  string formatting (Feature 18=1), it's VULNERABLE. This captures semantic
+  context that regex alone cannot.
+
+TRAINING DATA:
+  The TrainingDataGenerator class contains ~780 labeled examples across all
+  9 OWASP categories. The MassiveTrainingDataGenerator (separate file) expands
+  this to 50,000+ examples through programmatic generation. Each example is:
+  (code_snippet: str, context_dict: Dict, label: int)  where label 1=vulnerable.
+
+AUTO-TRAINING:
+  On first startup, if no model file exists at models/vuln_classifier.txt,
+  the classifier triggers training automatically. This takes about 15 seconds
+  for 780 examples or ~2 minutes for 50,000. After training, the model is
+  saved to disk and loaded immediately for future runs.
+
+SPECIALIST MODELS:
+  For each vulnerability type, a specialist LightGBM model can exist:
+  vuln_sqli.txt, vuln_cmdi.txt, vuln_xss.txt, vuln_path.txt, etc.
+  These are blended: 70% specialist + 30% general model prediction.
+  Specialist models outperform the general model on their specific vulnerability
+  type because they're trained only on examples of that type.
+
+TRAINING PARAMETERS:
+  objective: binary (binary classification)
+  metric: auc + binary_logloss
+  num_leaves: 31 (max leaves per tree)
+  learning_rate: 0.03 (conservative, prevents overfitting)
+  feature_fraction: 0.8 (80% of features per tree — adds randomness)
+  bagging_fraction: 0.8 + bagging_freq: 5 (stochastic bagging)
+  max_depth: 6
+  min_data_in_leaf: 5 (allows learning on small sub-groups)
+  early_stopping: 20 rounds (stops if validation doesn't improve)
+  num_boost_round: 500 max (but early stopping usually kicks in around 100-200)
+
+================================================================================
+SECTION 19: STAGE 3 — RULE-BASED HEURISTIC FALLBACK
+================================================================================
+
+File: core/ml_classifier.py (_rule_based_predict method)
+
+When neither CodeBERT nor LightGBM is available (never trained, missing deps),
+the system falls back to simple scoring heuristics:
+
+  score += 0.30 for string concatenation in execute()
+  score += 0.30 for shell=True
+  score += 0.40 for eval() or exec()
+  score += 0.20 for user input sources (request., input(), sys.argv)
+  score += 0.25 for weak crypto (md5, sha1)
+  score += 0.35 for hardcoded password/secret literal
+
+  score *= 0.4 if sanitization found (escape, sanitize, shlex.quote)
+  (reduces score heavily if a known-safe pattern is present)
+
+  Returns (score > 0.5, min(score, 0.95))
+
+This fallback is intentionally conservative — it would rather produce higher
+false positives (which get filtered by Ollama) than miss real vulnerabilities.

@@ -229,44 +229,114 @@ class RemediationFetcher:
         
         return remediation if remediation else None
     
+    def get_ai_fix_diff(self, finding: Dict) -> str:
+        """Generate a specific unified diff patch for the vulnerable code snippet.
+
+        Uses the local Ollama LLM to produce a *concrete*, context-aware fix for
+        the exact code in the finding — not generic advice.  Falls back silently
+        to an empty string if Ollama is unavailable or times out.
+
+        The diff is cached by finding fingerprint so subsequent calls are instant.
+        """
+        import hashlib, json as _json
+
+        # Cache key: file + line + vuln_type
+        fp = f"{finding.get('file_path','')}:{finding.get('line_number','')}" \
+             f":{finding.get('vuln_type') or finding.get('type','')}"
+        cache_key = "diff:" + hashlib.sha256(fp.encode()).hexdigest()
+        if cache_key in self.cache:
+            return self.cache[cache_key]
+
+        line_content = (finding.get("line_content") or finding.get("match") or "").strip()
+        if not line_content:
+            return ""
+
+        context = (finding.get("context_window") or line_content)[:1200]
+        vuln_type = finding.get("vuln_type") or finding.get("type") or "unknown"
+        desc = finding.get("description", "")
+        file_path = finding.get("file_path", "unknown")
+        line_num  = finding.get("line_number", 0)
+
+        prompt = f"""You are a senior security engineer. Fix the following {vuln_type} vulnerability.
+
+FILE: {file_path}  LINE: {line_num}
+VULNERABILITY: {desc}
+VULNERABLE CODE:
+```
+{context}
+```
+
+Produce ONLY a unified diff patch (diff -u format) that fixes this specific vulnerability.
+- Keep surrounding lines unchanged.
+- Add --- and +++ headers.
+- Be minimal: change only what is necessary to fix the vulnerability.
+- Do NOT add explanatory text, only the diff.
+
+```diff
+"""
+        try:
+            import ollama as _ollama
+            resp = _ollama.chat(
+                model="codellama:7b-instruct",
+                messages=[{"role": "user", "content": prompt}],
+                options={"temperature": 0.05, "num_predict": 512},
+            )
+            raw = resp["message"]["content"].strip()
+            # Extract diff block if wrapped in markdown
+            if "```" in raw:
+                raw = raw.split("```")[0] if raw.startswith("---") else \
+                      raw.split("```diff")[-1].split("```")[0]
+            diff_text = raw.strip()
+            self.cache[cache_key] = diff_text
+            return diff_text
+        except Exception:
+            self.cache[cache_key] = ""
+            return ""
+
     def get_comprehensive_remediation(self, finding: Dict) -> str:
         """
         Get comprehensive remediation text combining all sources.
-        
+
         Args:
             finding: Finding dictionary
-        
+
         Returns:
-            Comprehensive remediation text
+            Comprehensive remediation text including an AI-generated diff if available.
         """
         remediation_data = self.fetch_remediation(finding)
-        
-        text = "🔧 Remediation Guide\n"
+
+        text  = "🔧 Remediation Guide\n"
         text += "=" * 70 + "\n\n"
-        
-        # Main recommendation
-        if remediation_data.get('recommendation'):
+
+        if remediation_data.get("recommendation"):
             text += f"📋 Recommendation:\n{remediation_data['recommendation']}\n\n"
-        
-        # Code examples
-        if remediation_data.get('code_examples'):
+
+        if remediation_data.get("code_examples"):
             text += "💻 Code Examples:\n"
-            for i, example in enumerate(remediation_data['code_examples'], 1):
+            for i, example in enumerate(remediation_data["code_examples"], 1):
                 text += f"\nExample {i}:\n{example}\n"
             text += "\n"
-        
-        # References
-        if remediation_data.get('references'):
+
+        if remediation_data.get("references"):
             text += "📚 References:\n"
-            for ref in remediation_data['references']:
+            for ref in remediation_data["references"]:
                 text += f"- {ref}\n"
             text += "\n"
-        
-        # Best practices
-        if remediation_data.get('best_practices'):
+
+        if remediation_data.get("best_practices"):
             text += "✅ Best Practices:\n"
-            for practice in remediation_data['best_practices']:
+            for practice in remediation_data["best_practices"]:
                 text += f"- {practice}\n"
-        
+
+        # AI-generated diff patch (context-specific fix)
+        try:
+            diff = self.get_ai_fix_diff(finding)
+            if diff:
+                text += "\n🤖 AI-Generated Fix Patch:\n"
+                text += "```diff\n" + diff + "\n```\n"
+        except Exception:
+            pass
+
         return text
+
 

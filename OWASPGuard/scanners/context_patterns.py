@@ -279,18 +279,18 @@ class ContextAwareScanner(ast.NodeVisitor):
             return lines[line_num - 1].strip()
         return ''
 
-    def _get_code_snippet(self, line_num: int, context: int = 2) -> str:
-        """Get a small code snippet around the given line for better UI context."""
+    def _get_code_snippet(self, line_num: int, context: int = 6) -> str:
+        """Get a code snippet around the given line for UI context (±context lines).
+        
+        No prefix markers are added — the UI highlights the vulnerable line
+        using the stored line_number field.
+        """
         lines = self.source_code.split('\n')
         if not (1 <= line_num <= len(lines)):
             return ''
         start = max(1, line_num - context)
         end = min(len(lines), line_num + context)
-        snippet_lines = []
-        for i in range(start, end + 1):
-            prefix = '>> ' if i == line_num else '   '
-            snippet_lines.append(f"{prefix}{lines[i - 1].rstrip()}")
-        return '\n'.join(snippet_lines)
+        return '\n'.join(lines[start - 1:end])
 
 
 def run_context_analysis(file_path: Path) -> List[Dict]:

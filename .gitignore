@@ -26,6 +26,8 @@ wheels/
 *.egg
 reports/
 *.pdf
+# Local GitHub Actions runner output
+/artifacts/
 # Ignore scan/report JSON, not package.json or package-lock.json
 reports/*.json
 scan_results.json
@@ -39,6 +41,8 @@ scan_results.json
 # OWASPGuard local databases
 scanners/sca/*.db
 *.db
+*.db-shm
+*.db-wal
 # Cache directories
 .cve_cache/
 gui/.cve_cache/

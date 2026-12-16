@@ -167,19 +167,18 @@ class PythonScanner:
     def _analyze_ast(self, tree: ast.AST, file_path: Path, content: str) -> List[Dict]:
         """
         Analyze AST for injection vulnerabilities.
-        
+
         Args:
             tree: Parsed AST
             file_path: Path to file
             content: File content
-        
+
         Returns:
             List of AST-based findings
         """
         findings = []
-        
-        # Visitor to find SQL injection patterns with data flow analysis
-        class SQLInjectionVisitor(ast.NodeVisitor):
+
+        class InjectionVisitor(ast.NodeVisitor):
             def __init__(self, file_path, content, context_analyzer, tree):
                 self.file_path = file_path
                 self.content = content
@@ -187,109 +186,276 @@ class PythonScanner:
                 self.findings = []
                 self.user_input_vars: Set[str] = set()
                 self._collect_user_inputs(tree)
-            
-            def _collect_user_inputs(self, tree: ast.AST):
-                """Collect variables that come from user input."""
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Assign):
-                        for target in node.targets:
-                            if isinstance(target, ast.Name):
-                                # Check if value comes from user input
-                                if isinstance(node.value, ast.Call):
-                                    if isinstance(node.value.func, ast.Attribute):
-                                        attr_name = node.value.func.attr.lower()
-                                        if any(source in attr_name for source in ['get', 'post', 'input', 'request']):
-                                            self.user_input_vars.add(target.id)
-            
-            def visit_Call(self, node):
-                # Check for cursor.execute() with string concatenation
-                if isinstance(node.func, ast.Attribute):
-                    if node.func.attr in ['execute', 'executemany']:
-                        # Check if arguments contain string concatenation
-                        for arg in node.args:
-                            # Check for string concatenation
-                            if isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Add):
-                                # Check if it involves user input
-                                is_vulnerable = self._check_user_input_in_node(arg)
-                                
-                                if is_vulnerable:
-                                    # Check if it's parameterized (second arg is list/tuple)
-                                    is_parameterized = len(node.args) > 1 and isinstance(
-                                        node.args[1], (ast.List, ast.Tuple, ast.Dict)
-                                    )
-                                    
-                                    if not is_parameterized:
-                                        line_num = node.lineno
-                                        lines = self.content.split('\n')
-                                        line_content = lines[line_num - 1] if line_num <= len(lines) else ''
-                                        
-                                        self.findings.append({
-                                            'rule_id': 'A03-SQLI-AST-001',
-                                            'line_number': line_num,
-                                            'line_content': line_content.strip(),
-                                            'match': 'String concatenation in SQL execution with user input',
-                                            'file_path': str(self.file_path),
-                                            'severity': 'HIGH',
-                                            'owasp_category': 'A03',
-                                            'description': 'SQL Injection vulnerability: User input concatenated into SQL query without parameterization',
-                                            'recommendation': 'Use parameterized queries: cursor.execute("SELECT * FROM users WHERE id = %s", [user_id])',
-                                            'confidence': 'high',
-                                            'exploitability': 'high'
-                                        })
-                            
-                            # Check for format strings with user input
-                            elif isinstance(arg, ast.JoinedStr) or (isinstance(arg, ast.Call) and 
-                                    isinstance(arg.func, ast.Attribute) and arg.func.attr == 'format'):
-                                is_vulnerable = self._check_user_input_in_node(arg)
-                                if is_vulnerable:
-                                    line_num = node.lineno
-                                    lines = self.content.split('\n')
-                                    line_content = lines[line_num - 1] if line_num <= len(lines) else ''
-                                    
-                                    self.findings.append({
-                                        'rule_id': 'A03-SQLI-AST-002',
-                                        'line_number': line_num,
-                                        'line_content': line_content.strip(),
-                                        'match': 'Formatted string in SQL execution with user input',
-                                        'file_path': str(self.file_path),
-                                        'severity': 'HIGH',
-                                        'owasp_category': 'A03',
-                                        'description': 'SQL Injection vulnerability: User input used in formatted SQL query',
-                                        'recommendation': 'Use parameterized queries instead of string formatting',
-                                        'confidence': 'high',
-                                        'exploitability': 'high'
-                                    })
-                
-                self.generic_visit(node)
-            
-            def _check_user_input_in_node(self, node: ast.AST) -> bool:
-                """Check if node contains user input variables."""
-                if isinstance(node, ast.Name):
-                    return node.id in self.user_input_vars
-                elif isinstance(node, ast.BinOp):
-                    return (self._check_user_input_in_node(node.left) or 
-                           self._check_user_input_in_node(node.right))
-                elif isinstance(node, ast.Call):
-                    # Check if function call is user input source
+
+            # ── Patterns that are DIRECTLY user-controlled ────────────────────
+            _USER_SOURCE_ATTRS = {
+                # Flask / Werkzeug
+                'args', 'form', 'json', 'data', 'values',
+                'cookies', 'headers', 'files', 'stream',
+                # Django
+                'GET', 'POST', 'body', 'META',
+                # FastAPI / Starlette
+                'query_params', 'path_params',
+            }
+            _USER_SOURCE_NAMES = {
+                'request', 'req', 'request_data', 'user_input',
+            }
+            _ROUTE_ATTRS = {
+                'route', 'get', 'post', 'put', 'delete', 'patch', 'head',
+                'api_view', 'action',
+            }
+
+            def _is_user_source_node(self, node: ast.AST) -> bool:
+                """Return True if node directly represents a user-controlled value."""
+                if isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Name) and node.func.id == 'input':
+                        return True
                     if isinstance(node.func, ast.Attribute):
-                        attr_name = node.func.attr.lower()
-                        if any(source in attr_name for source in ['get', 'post', 'input', 'request']):
+                        if node.func.attr in ('get', 'getlist', 'getall', 'getfirst'):
+                            obj = node.func.value
+                            if isinstance(obj, ast.Attribute):
+                                if (obj.attr in self._USER_SOURCE_ATTRS and
+                                        isinstance(obj.value, ast.Name) and
+                                        obj.value.id in self._USER_SOURCE_NAMES):
+                                    return True
+                            elif isinstance(obj, ast.Name):
+                                if obj.id in self._USER_SOURCE_NAMES:
+                                    return True
+                # request.args['x'], request.form['name']
+                if isinstance(node, ast.Subscript):
+                    v = node.value
+                    if isinstance(v, ast.Attribute):
+                        if (v.attr in self._USER_SOURCE_ATTRS and
+                                isinstance(v.value, ast.Name) and
+                                v.value.id in self._USER_SOURCE_NAMES):
                             return True
-                    # Check arguments
-                    for arg in node.args:
-                        if self._check_user_input_in_node(arg):
-                            return True
-                elif isinstance(node, ast.Attribute):
-                    # Check attribute access (e.g., request.args.get)
-                    if isinstance(node.value, ast.Name):
-                        if node.value.id.lower() in ['request', 'req']:
+                    if isinstance(v, ast.Name) and v.id in self._USER_SOURCE_NAMES:
+                        return True
+                # request.json / request.data / request.body (bare attr)
+                if isinstance(node, ast.Attribute):
+                    if (node.attr in self._USER_SOURCE_ATTRS and
+                            isinstance(node.value, ast.Name) and
+                            node.value.id in self._USER_SOURCE_NAMES):
+                        return True
+                # sys.argv[n]
+                if isinstance(node, ast.Subscript):
+                    v = node.value
+                    if isinstance(v, ast.Attribute):
+                        if (v.attr == 'argv' and isinstance(v.value, ast.Name) and
+                                v.value.id == 'sys'):
                             return True
                 return False
-        
-        visitor = SQLInjectionVisitor(file_path, content, self.context_analyzer, tree)
+
+            def _collect_user_inputs(self, tree: ast.AST):
+                """Walk AST and mark every variable that receives user-controlled data."""
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        for deco in node.decorator_list:
+                            is_route = False
+                            if isinstance(deco, ast.Call):
+                                if isinstance(deco.func, ast.Attribute):
+                                    if deco.func.attr in self._ROUTE_ATTRS:
+                                        is_route = True
+                                elif isinstance(deco.func, ast.Name):
+                                    if deco.func.id in self._ROUTE_ATTRS:
+                                        is_route = True
+                            elif isinstance(deco, ast.Attribute):
+                                if deco.attr in self._ROUTE_ATTRS:
+                                    is_route = True
+                            if is_route:
+                                for arg in node.args.args:
+                                    if arg.arg not in ('self', 'cls'):
+                                        self.user_input_vars.add(arg.arg)
+
+                    if isinstance(node, ast.Assign):
+                        if self._is_user_source_node(node.value):
+                            for target in node.targets:
+                                if isinstance(target, ast.Name):
+                                    self.user_input_vars.add(target.id)
+                                elif isinstance(target, ast.Tuple):
+                                    for elt in target.elts:
+                                        if isinstance(elt, ast.Name):
+                                            self.user_input_vars.add(elt.id)
+                        else:
+                            rhs_names = {n.id for n in ast.walk(node.value)
+                                         if isinstance(n, ast.Name)}
+                            if rhs_names & self.user_input_vars:
+                                for target in node.targets:
+                                    if isinstance(target, ast.Name):
+                                        self.user_input_vars.add(target.id)
+
+                    elif isinstance(node, ast.AnnAssign) and node.value:
+                        if self._is_user_source_node(node.value):
+                            if isinstance(node.target, ast.Name):
+                                self.user_input_vars.add(node.target.id)
+
+            def _is_user_controlled(self, node: ast.AST) -> bool:
+                """Recursively check if an AST subtree carries user-controlled data."""
+                if isinstance(node, ast.Name):
+                    return node.id in self.user_input_vars
+                if isinstance(node, ast.BinOp):
+                    return (self._is_user_controlled(node.left) or
+                            self._is_user_controlled(node.right))
+                if isinstance(node, ast.JoinedStr):
+                    return any(self._is_user_controlled(v) for v in node.values
+                               if isinstance(v, ast.FormattedValue))
+                if isinstance(node, ast.FormattedValue):
+                    return self._is_user_controlled(node.value)
+                if isinstance(node, ast.Call):
+                    if self._is_user_source_node(node):
+                        return True
+                    if any(self._is_user_controlled(a) for a in node.args):
+                        return True
+                    if any(self._is_user_controlled(kw.value) for kw in node.keywords):
+                        return True
+                if isinstance(node, ast.Attribute):
+                    return self._is_user_controlled(node.value) or self._is_user_source_node(node)
+                if isinstance(node, ast.Subscript):
+                    return (self._is_user_controlled(node.value) or
+                            self._is_user_controlled(node.slice) or
+                            self._is_user_source_node(node))
+                return False
+
+            def _make_finding(self, node, rule_id, description,
+                              recommendation, severity='HIGH', vuln_type=None):
+                line_num = node.lineno
+                lines = self.content.split('\n')
+                line_content = lines[line_num - 1] if line_num <= len(lines) else ''
+                return {
+                    'rule_id': rule_id,
+                    'line_number': line_num,
+                    'line_content': line_content.strip(),
+                    'match': description,
+                    'file_path': str(self.file_path),
+                    'severity': severity,
+                    'owasp_category': 'A03',
+                    'description': description,
+                    'recommendation': recommendation,
+                    'confidence': 'high',
+                    'exploitability': 'high',
+                    'type': vuln_type or (rule_id.split('-')[1].lower() if '-' in rule_id else 'injection'),
+                }
+
+            def visit_Call(self, node):
+                # ── SQL Injection ─────────────────────────────────────────────
+                if isinstance(node.func, ast.Attribute):
+                    if node.func.attr in ('execute', 'executemany', 'executescript',
+                                          'raw', 'query'):
+                        for arg in node.args:
+                            if self._is_user_controlled(arg):
+                                is_param = (len(node.args) > 1 and
+                                            isinstance(node.args[1],
+                                                       (ast.List, ast.Tuple, ast.Dict)))
+                                if not is_param:
+                                    self.findings.append(self._make_finding(
+                                        node, 'A03-SQLI-AST-001',
+                                        'SQL Injection: user-controlled data in execute() without parameterization',
+                                        "Use cursor.execute('SELECT * FROM t WHERE id=%s', [user_id])",
+                                        vuln_type='sql_injection'
+                                    ))
+                                break
+
+                    # ── Command Injection ─────────────────────────────────────
+                    elif node.func.attr in ('system', 'popen'):
+                        for arg in node.args:
+                            if self._is_user_controlled(arg):
+                                self.findings.append(self._make_finding(
+                                    node, 'A03-CMD-AST-001',
+                                    'Command Injection: user-controlled data in os.system/os.popen',
+                                    'Use subprocess.run([cmd, arg], shell=False).',
+                                    severity='CRITICAL', vuln_type='command_injection'
+                                ))
+                                break
+
+                    elif node.func.attr in ('call', 'run', 'check_output',
+                                            'check_call', 'Popen'):
+                        has_shell = any(
+                            isinstance(kw.value, ast.Constant) and
+                            kw.value.value is True and kw.arg == 'shell'
+                            for kw in node.keywords
+                        )
+                        if has_shell:
+                            for arg in node.args:
+                                if self._is_user_controlled(arg):
+                                    self.findings.append(self._make_finding(
+                                        node, 'A03-CMD-AST-002',
+                                        'Command Injection: user-controlled data in subprocess(shell=True)',
+                                        'Set shell=False and pass a list of arguments.',
+                                        severity='CRITICAL', vuln_type='command_injection'
+                                    ))
+                                    break
+
+                    # ── Path Traversal ────────────────────────────────────────
+                    elif node.func.attr in ('send_file', 'send_from_directory',
+                                            'FileResponse', 'read_text', 'read_bytes'):
+                        for arg in node.args:
+                            if self._is_user_controlled(arg):
+                                self.findings.append(self._make_finding(
+                                    node, 'A03-PATH-AST-001',
+                                    'Path Traversal: user-controlled path in file function',
+                                    'Use secure_filename() and restrict to a safe base directory.',
+                                    vuln_type='path_traversal'
+                                ))
+                                break
+
+                    # ── SSTI ──────────────────────────────────────────────────
+                    elif node.func.attr == 'render_template_string':
+                        for arg in node.args:
+                            if self._is_user_controlled(arg):
+                                self.findings.append(self._make_finding(
+                                    node, 'A03-SSTI-AST-001',
+                                    'SSTI: user-controlled string in render_template_string()',
+                                    'Use render_template() with static template files only.',
+                                    severity='CRITICAL', vuln_type='ssti'
+                                ))
+                                break
+
+                    # ── Insecure Deserialization ──────────────────────────────
+                    elif node.func.attr in ('loads', 'load'):
+                        obj_name = (node.func.value.id
+                                    if isinstance(node.func.value, ast.Name) else '')
+                        if obj_name in ('pickle', 'yaml', 'marshal', 'shelve'):
+                            for arg in node.args:
+                                if self._is_user_controlled(arg):
+                                    self.findings.append(self._make_finding(
+                                        node, 'A03-DESER-AST-001',
+                                        f'Insecure Deserialization: user input in {obj_name}.loads()',
+                                        'Never deserialize untrusted data. Use yaml.safe_load() for YAML.',
+                                        severity='CRITICAL', vuln_type='deserialization'
+                                    ))
+                                    break
+
+                # ── open() with user input ────────────────────────────────────
+                elif isinstance(node.func, ast.Name) and node.func.id == 'open':
+                    for arg in node.args:
+                        if self._is_user_controlled(arg):
+                            self.findings.append(self._make_finding(
+                                node, 'A03-PATH-AST-002',
+                                'Path Traversal: user-controlled data in open()',
+                                'Validate paths with os.path.realpath() and check within allowed directory.',
+                                vuln_type='path_traversal'
+                            ))
+                            break
+
+                # ── eval/exec with user input ─────────────────────────────────
+                elif isinstance(node.func, ast.Name) and node.func.id in ('eval', 'exec'):
+                    for arg in node.args:
+                        if self._is_user_controlled(arg):
+                            self.findings.append(self._make_finding(
+                                node, 'A03-CODE-AST-001',
+                                f'Code Injection: user-controlled data in {node.func.id}()',
+                                'Never pass user input to eval() or exec().',
+                                severity='CRITICAL', vuln_type='code_injection'
+                            ))
+                            break
+
+                self.generic_visit(node)
+
+        visitor = InjectionVisitor(file_path, content, self.context_analyzer, tree)
         visitor.visit(tree)
-        
+
         return visitor.findings
+
     
     def _get_node_at_line(self, tree: ast.AST, line_num: int) -> Optional[ast.AST]:
         """Get AST node at specific line number."""

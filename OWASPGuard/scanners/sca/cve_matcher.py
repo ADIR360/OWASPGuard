@@ -3,6 +3,7 @@ CVE matcher for dependency vulnerabilities.
 Uses local CVE database, OSV database, and online sources to match dependencies.
 """
 import json
+import threading
 from pathlib import Path
 from typing import List, Dict, Optional
 from core.cve_fetcher import CVEFetcher
@@ -20,15 +21,19 @@ except ImportError:
 class CVEMatcher:
     """Matches dependencies against local CVE database."""
     
-    def __init__(self, cve_db_path: str = "scanners/sca/local_cve_db.json", use_online: bool = True):
+    def __init__(self, cve_db_path: str = None, use_online: bool = True):
         """
         Initialize CVE matcher.
         
         Args:
-            cve_db_path: Path to local CVE database JSON file
+            cve_db_path: Path to local CVE database JSON file (auto-detected if None)
             use_online: Whether to fetch CVE data from online sources
         """
-        self.cve_db_path = Path(cve_db_path)
+        # Resolve path relative to this module's directory so it works regardless of CWD
+        if cve_db_path is None:
+            self.cve_db_path = Path(__file__).parent / "local_cve_db.json"
+        else:
+            self.cve_db_path = Path(cve_db_path)
         self.cve_database: Dict = {}
         self.use_online = use_online
         self.cve_fetcher = CVEFetcher() if use_online else None
@@ -37,7 +42,7 @@ class CVEMatcher:
         if OSV_AVAILABLE and OSVDatabase:
             try:
                 self.osv_db = OSVDatabase()
-            except:
+            except Exception:
                 self.osv_db = None
         else:
             self.osv_db = None
@@ -46,22 +51,18 @@ class CVEMatcher:
     
     def _load_cve_database(self):
         """Load CVE database from JSON file."""
-        # Try relative path first
-        if not self.cve_db_path.exists():
-            # Try absolute path from project root
-            self.cve_db_path = Path(__file__).parent.parent.parent / "scanners" / "sca" / "local_cve_db.json"
-        
         if self.cve_db_path.exists():
             try:
                 with open(self.cve_db_path, 'r', encoding='utf-8') as f:
                     self.cve_database = json.load(f)
+                print(f"[+] CVE local database loaded: {len(self.cve_database)} packages")
             except (json.JSONDecodeError, IOError) as e:
                 print(f"[!] Warning: Could not load CVE database: {e}")
                 self.cve_database = {}
         else:
             # Initialize with empty database
             self.cve_database = {}
-            print("[!] Warning: CVE database not found. SCA scanning will be limited.")
+            print(f"[!] Warning: CVE database not found at {self.cve_db_path}. SCA scanning will use OSV/online sources.")
     
     def match(self, dependencies: List[Dict]) -> List[Dict]:
         """
@@ -134,13 +135,35 @@ class CVEMatcher:
                 except Exception as e:
                     pass  # Fallback to other sources
             
-            # Fetch from online sources if enabled (fallback)
-            if self.use_online and self.cve_fetcher:
-                try:
-                    online_vulns = self.cve_fetcher.fetch_vulnerabilities(package, version, ecosystem)
-                    
-                    for vuln in online_vulns:
-                        # Check if version is affected
+            # Fetch from online sources ONLY if OSV + local db found nothing,
+            # and only with a hard wall-clock deadline so a single slow NVD
+            # request cannot stall the entire scan pipeline.
+            osv_or_local_found = any(
+                v.get('source') in ('local_db', 'osv_db')
+                for v in vulnerabilities
+            )
+            if self.use_online and self.cve_fetcher and not osv_or_local_found:
+                _result: List[Dict] = []
+                _exc: List[Exception] = []
+
+                def _fetch():
+                    try:
+                        _result.extend(
+                            self.cve_fetcher.fetch_vulnerabilities(package, version, ecosystem)
+                        )
+                    except Exception as exc:
+                        _exc.append(exc)
+
+                _t = threading.Thread(target=_fetch, daemon=True)
+                _t.start()
+                _t.join(timeout=12)  # hard ceiling: 12 s per dep
+
+                if _exc:
+                    print(f"[!] Error fetching online CVE data for {package}: {_exc[0]}")
+                elif _t.is_alive():
+                    print(f"[!] Online CVE lookup timed out for {package} – skipping")
+                else:
+                    for vuln in _result:
                         if self._is_version_affected(version, vuln.get('affected_versions', [])):
                             vulnerabilities.append({
                                 'package': package,
@@ -152,8 +175,6 @@ class CVEMatcher:
                                 'affected_versions': vuln.get('affected_versions', []),
                                 'source': 'online'
                             })
-                except Exception as e:
-                    print(f"[!] Error fetching online CVE data for {package}: {e}")
         
         # Deduplicate by CVE ID
         seen_cves = set()

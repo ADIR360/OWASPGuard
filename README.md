@@ -24,6 +24,7 @@
 
 - [Why OWASPGuard?](#-why-owaspguard)
 - [Key Features](#-key-features)
+- [GitHub Actions](#-github-actions)
 - [Architecture Overview](#-architecture-overview)
 - [The 6-Phase Scanning Pipeline](#-the-6-phase-scanning-pipeline)
   - [Phase 1: SAST — Static Application Security Testing](#phase-1-sast--static-application-security-testing)
@@ -80,6 +81,23 @@ Traditional SAST tools drown developers in false positives — often **60–80%*
 - **🖥️ Modern Dashboard** — React 18 + Vite frontend with dark theme, glassmorphism, and real-time analytics
 - **🐳 Docker Ready** — Multi-stage Dockerfile with Node.js frontend build and Python API
 - **🔄 Auto-Scan** — Background worker for scheduled repository scanning with configurable intervals
+
+## ⚙️ GitHub Actions
+
+The scanner workflows run on pushes and pull requests targeting `main`, and can also be started manually with **workflow_dispatch**. Each workflow scans the checked-out repository and uploads a redacted JSON report as a GitHub Actions artifact retained for 7 days.
+
+| Workflow | Task |
+|---|---|
+| `sast.yml` | SAST scan, followed by the GNN workflow |
+| `gnn.yml` | Standalone/manual GNN scan, or reusable GNN scan that adds findings to SAST results |
+| `sca.yml` | Dependency vulnerability scan |
+| `secrets.yml` | Secrets and environment/configuration scan |
+| `cicd.yml` | CI/CD configuration scan |
+| `iac.yml` | Infrastructure-as-code scan |
+
+The dashboard scan forms also let users select one or more scanner pipelines to run locally through the API. All pipelines are selected by default; when SAST and GNN are both selected, SAST runs first and its findings are passed to GNN. This UI path does not dispatch GitHub Actions.
+
+Reports omit source lines and matched values. Findings are report-only; a scan does not fail merely because it finds an issue. The AI analysis workflow and GNN retraining are deferred until an AI runtime and curated training data are configured.
 
 ---
 

@@ -2,6 +2,7 @@
 Scan orchestrator - coordinates all scanners and manages scan workflow.
 This is the main controller for the entire scanning process.
 """
+import os
 import time
 from pathlib import Path
 from typing import List, Dict, Optional
@@ -16,6 +17,8 @@ from core.remediation_fetcher import RemediationFetcher
 from core.incremental_scanner import IncrementalScanner
 from core.parallel_scanner import ParallelScanner
 
+SCAN_COMPONENTS = ("sast", "sca", "secrets", "cicd", "iac", "gnn")
+
 # Try to import taint analysis
 try:
     from scanners.taint_analysis import run_taint_analysis
@@ -24,6 +27,14 @@ except ImportError:
     TAINT_AVAILABLE = False
     run_taint_analysis = None
 
+# Try to import cross-file taint engine
+try:
+    from scanners.cross_file_taint import run_cross_file_taint
+    CROSS_FILE_TAINT_AVAILABLE = True
+except ImportError:
+    CROSS_FILE_TAINT_AVAILABLE = False
+    run_cross_file_taint = None
+
 # Try to import entropy scanner
 try:
     from scanners.entropy_scanner import EntropyScanner
@@ -31,6 +42,31 @@ try:
 except ImportError:
     ENTROPY_AVAILABLE = False
     EntropyScanner = None
+
+# Try to import CI/CD scanner
+try:
+    from scanners.cicd_scanner import CICDScanner
+    CICD_AVAILABLE = True
+except ImportError:
+    CICD_AVAILABLE = False
+    CICDScanner = None
+
+# Try to import IaC scanner
+try:
+    from scanners.iac_scanner import IaCScanner
+    IAC_AVAILABLE = True
+except ImportError:
+    IAC_AVAILABLE = False
+    IaCScanner = None
+
+# Try to import GNN scanner
+try:
+    from core.gnn.gnn_scanner import scan_directory_gnn, GNN_ENABLED
+    GNN_AVAILABLE = True
+except ImportError:
+    GNN_AVAILABLE = False
+    GNN_ENABLED = False
+    scan_directory_gnn = None
 
 # Try to import context-aware scanner
 try:
@@ -50,6 +86,7 @@ if str(project_root) not in sys.path:
 try:
     from scanners.sast.python_scanner import PythonScanner
     from scanners.sast.js_scanner import JavaScriptScanner
+    from scanners.sast.java_scanner import JavaScanner
     from scanners.comprehensive_scanner import ComprehensiveScanner
     from scanners.sca.dependency_parser import DependencyParser
     from scanners.sca.cve_matcher import CVEMatcher
@@ -67,6 +104,7 @@ except ImportError as e:
     print(f"[!] Warning: Could not import scanners: {e}")
     PythonScanner = None
     JavaScriptScanner = None
+    JavaScanner = None
     ComprehensiveScanner = None
     DependencyParser = None
     CVEMatcher = None
@@ -83,11 +121,27 @@ except ImportError as e:
     LoggingFailuresScanner = None
     SSRFScanner = None
 
+# ── jinject: AST taint-tracking injection scanner (primary SAST layer) ────────
+try:
+    from core.jinject_scanner import OWASPGuardJinjectScanner
+    JINJECT_AVAILABLE = True
+except ImportError as e:
+    print(f"[!] Warning: jinject_scanner not available: {e}")
+    OWASPGuardJinjectScanner = None
+    JINJECT_AVAILABLE = False
+
 
 class ScanOrchestrator:
     """Orchestrates the entire scanning process."""
     
-    def __init__(self, project_path: str, languages: List[str] = None, max_workers: int = 4, use_online_cve: bool = True):
+    def __init__(
+        self,
+        project_path: str,
+        languages: List[str] = None,
+        max_workers: int = 4,
+        use_online_cve: bool = True,
+        components: Optional[set[str]] = None,
+    ):
         """
         Initialize scan orchestrator.
         
@@ -96,11 +150,16 @@ class ScanOrchestrator:
             languages: List of languages to scan
             max_workers: Maximum number of worker threads
             use_online_cve: Whether to fetch CVE data from online sources
+            components: Optional subset of scanners to initialize for a component scan
         """
         self.project_path = project_path
         self.languages = languages or ['python', 'javascript']
         self.max_workers = max_workers
         self.use_online_cve = use_online_cve
+        self.components = frozenset(components) if components is not None else None
+
+        def enabled(component: str) -> bool:
+            return self.components is None or component in self.components
         
         # Initialize components
         self.file_loader = FileLoader(project_path, languages)
@@ -109,18 +168,35 @@ class ScanOrchestrator:
         self.risk_engine = RiskEngine()
         
         # Initialize scanners
-        if PythonScanner:
+        if enabled('sast') and PythonScanner:
             self.python_scanner = PythonScanner(self.rule_engine) if 'python' in self.languages else None
         else:
             self.python_scanner = None
-        
-        if JavaScriptScanner:
+
+        if enabled('sast') and JavaScriptScanner:
             self.js_scanner = JavaScriptScanner(self.rule_engine) if 'javascript' in self.languages else None
         else:
             self.js_scanner = None
-        
+
+        # Java scanner (covers Spring Boot, Jakarta EE, Android)
+        if enabled('sast') and JavaScanner:
+            self.java_scanner = JavaScanner() if 'java' in self.languages else None
+        else:
+            self.java_scanner = None
+
+        # ── jinject: PRIMARY injection/taint scanner ─────────────────────────
+        if enabled('sast') and JINJECT_AVAILABLE and OWASPGuardJinjectScanner:
+            try:
+                self.jinject_scanner = OWASPGuardJinjectScanner()
+                print("[*] jinject AST taint scanner: ACTIVE")
+            except Exception as e:
+                print(f"[!] jinject init failed: {e}")
+                self.jinject_scanner = None
+        else:
+            self.jinject_scanner = None
+
         # Comprehensive scanner for maximum coverage
-        if ComprehensiveScanner:
+        if enabled('sast') and ComprehensiveScanner:
             try:
                 self.comprehensive_scanner = ComprehensiveScanner(self.rule_engine)
             except:
@@ -128,22 +204,22 @@ class ScanOrchestrator:
         else:
             self.comprehensive_scanner = None
         
-        if DependencyParser:
+        if enabled('sca') and DependencyParser:
             self.dependency_parser = DependencyParser()
         else:
             self.dependency_parser = None
         
-        if CVEMatcher:
+        if enabled('sca') and CVEMatcher:
             self.cve_matcher = CVEMatcher(use_online=self.use_online_cve)
         else:
             self.cve_matcher = None
         
-        if SecretsScanner:
+        if enabled('secrets') and SecretsScanner:
             self.secrets_scanner = SecretsScanner(self.rule_engine)
         else:
             self.secrets_scanner = None
         
-        if EnvScanner:
+        if enabled('secrets') and EnvScanner:
             self.env_scanner = EnvScanner(self.rule_engine)
         else:
             self.env_scanner = None
@@ -164,10 +240,22 @@ class ScanOrchestrator:
         self.parallel_scanner = ParallelScanner(max_workers=self.max_workers)
         
         # Entropy scanner
-        if ENTROPY_AVAILABLE and EntropyScanner:
+        if (enabled('sast') or enabled('secrets')) and ENTROPY_AVAILABLE and EntropyScanner:
             self.entropy_scanner = EntropyScanner()
         else:
             self.entropy_scanner = None
+        
+        # CI/CD scanner
+        if enabled('cicd') and CICD_AVAILABLE and CICDScanner:
+            self.cicd_scanner = CICDScanner()
+        else:
+            self.cicd_scanner = None
+        
+        # IaC scanner
+        if enabled('iac') and IAC_AVAILABLE and IaCScanner:
+            self.iac_scanner = IaCScanner()
+        else:
+            self.iac_scanner = None
         
         # Severity scorer and remediation fetcher
         from core.severity_scorer import SeverityScorer
@@ -176,7 +264,7 @@ class ScanOrchestrator:
         self.remediation_fetcher = RemediationFetcher()
         
         # Initialize OWASP Top 10 scanners
-        if OWASP_SCANNERS_AVAILABLE:
+        if enabled('sast') and OWASP_SCANNERS_AVAILABLE:
             self.owasp_scanners = {
                 'A01': AccessControlScanner() if AccessControlScanner else None,
                 'A02': CryptoScanner() if CryptoScanner else None,
@@ -192,11 +280,84 @@ class ScanOrchestrator:
             self.owasp_scanners = {}
         
         # ML Classifier
-        try:
-            from core.ml_classifier import VulnerabilityClassifier
-            self.ml_classifier = VulnerabilityClassifier()
-        except:
-            self.ml_classifier = None
+        self.ml_classifier = None
+        if enabled('sast'):
+            try:
+                from core.ml_classifier import VulnerabilityClassifier
+                self.ml_classifier = VulnerabilityClassifier()
+            except ImportError:
+                self.ml_classifier = None
+
+        # GNN scanner (feature-flagged; enabled via OWASPGUARD_GNN_ENABLED=true)
+        self._gnn_enabled = GNN_AVAILABLE and (
+            GNN_ENABLED
+            or os.getenv("OWASPGUARD_GNN_ENABLED", "false").lower() == "true"
+            or (self.components is not None and "gnn" in self.components)
+        )
+
+    def scan_component(
+        self,
+        component: str,
+        prior_findings: Optional[List[Dict]] = None,
+    ) -> Dict:
+        """Run one scanner component without invoking the remaining pipeline stages."""
+        component_methods = {
+            'sast': self._run_sast_component,
+            'sca': self._run_sca_scan,
+            'secrets': self._run_config_scan,
+            'cicd': self._run_cicd_scan,
+            'iac': self._run_iac_scan,
+            'gnn': self._run_gnn_scan,
+        }
+        if component not in component_methods:
+            raise ValueError(f"Unsupported scan component: {component}")
+
+        if self.components is not None and component not in self.components:
+            raise ValueError(f"Component {component} was not enabled during initialization")
+        if component == 'gnn' and not self._gnn_enabled:
+            raise RuntimeError("GNN is disabled; set OWASPGUARD_GNN_ENABLED=true before running the scan")
+
+        self.findings = list(prior_findings or [])
+        start_time = time.time()
+        print(f"[*] Running {component.upper()} scan on {self.project_path}")
+        component_methods[component]()
+        self._post_process_findings()
+        self.scan_stats['scan_duration'] = time.time() - start_time
+        self.scan_stats['findings_count'] = len(self.findings)
+        return {
+            'findings': self.findings,
+            'stats': self.scan_stats,
+            'categorized': self.owasp_mapper.categorize_findings(self.findings),
+        }
+
+    def scan_components(self, components: List[str]) -> Dict:
+        """Run selected scanner components in pipeline order, then verify findings."""
+        requested = set(components)
+        if not requested:
+            raise ValueError("At least one scan component must be selected")
+        unsupported = requested.difference(SCAN_COMPONENTS)
+        if unsupported:
+            raise ValueError(f"Unsupported scan components: {', '.join(sorted(unsupported))}")
+
+        ordered_components = [component for component in SCAN_COMPONENTS if component in requested]
+        start_time = time.time()
+        prior_findings = []
+        for component in ordered_components:
+            self.scan_component(component, prior_findings=prior_findings)
+            prior_findings = self.findings
+
+        self._run_ai_verification()
+        self.scan_stats["scan_duration"] = time.time() - start_time
+        self.scan_stats["findings_count"] = len(self.findings)
+        return {
+            "findings": self.findings,
+            "stats": self.scan_stats,
+            "categorized": self.owasp_mapper.categorize_findings(self.findings),
+        }
+
+    def _run_sast_component(self) -> None:
+        self._run_cross_file_taint_scan()
+        self._run_sast_scan()
     
     def scan(self) -> Dict:
         """
@@ -210,6 +371,10 @@ class ScanOrchestrator:
         print(f"[*] Starting scan of {self.project_path}")
         print(f"[*] Languages: {', '.join(self.languages)}")
         
+        # Phase 0: Cross-file taint analysis (project-wide data flow)
+        print("\n[*] Phase 0: Cross-File Taint Analysis")
+        self._run_cross_file_taint_scan()
+        
         # Phase 1: SAST Scanning
         print("\n[*] Phase 1: Static Code Analysis (SAST)")
         self._run_sast_scan()
@@ -222,9 +387,25 @@ class ScanOrchestrator:
         print("\n[*] Phase 3: Configuration & Secrets Scanning")
         self._run_config_scan()
         
-        # Phase 4: Post-processing
+        # Phase 4: Post-processing (OWASP mapping, severity, dedup — NO AI yet)
         print("\n[*] Phase 4: Post-processing findings")
         self._post_process_findings()
+        
+        # Phase 5: CI/CD Pipeline Scanning
+        print("\n[*] Phase 5: CI/CD Pipeline Scanning")
+        self._run_cicd_scan()
+        
+        # Phase 6: Infrastructure-as-Code Scanning
+        print("\n[*] Phase 6: Infrastructure-as-Code Scanning")
+        self._run_iac_scan()
+
+        # Phase 7: GNN Structural Taint Analysis
+        print("\n[*] Phase 7: GNN Structural Taint Analysis")
+        self._run_gnn_scan()
+
+        # Phase 8: AI Verification (runs on ALL findings from ALL phases)
+        print("\n[*] Phase 8: AI Verification")
+        self._run_ai_verification()
         
         scan_duration = time.time() - start_time
         self.scan_stats['scan_duration'] = scan_duration
@@ -263,6 +444,20 @@ class ScanOrchestrator:
         self.scan_stats['files_scanned'] = len(files)
         
         if not files:
+            # Diagnostic: log why 0 files were found
+            print(f"[!] SAST: 0 scannable files found in {self.project_path}")
+            print(f"    Allowed extensions: {self.file_loader.allowed_extensions}")
+            print(f"    Languages: {self.languages}")
+            # Try listing what's actually in the directory for debugging
+            try:
+                from pathlib import Path as _P
+                all_in_dir = list(_P(self.project_path).rglob('*'))
+                source_files = [f for f in all_in_dir if f.is_file() and f.suffix in {'.py', '.js', '.jsx', '.ts', '.tsx', '.java', '.go', '.rb', '.php', '.c', '.cpp', '.cs', '.sh'}]
+                print(f"    Total files in dir: {len(all_in_dir)}, Source files: {len(source_files)}")
+                if source_files:
+                    print(f"    Sample source files: {[str(f.name) for f in source_files[:5]]}")
+            except Exception:
+                pass
             return
         
         print(f"[*] Scanning {len(files)} files...")
@@ -271,52 +466,70 @@ class ScanOrchestrator:
         def scan_single_file(file_path: Path) -> List[Dict]:
             """Scan a single file with all available scanners"""
             findings = []
-            
-            # Comprehensive scanner (primary)
+
+            # ── Layer 0: jinject AST taint scanner (PRIMARY — runs first) ────
+            # Covers: SQLi, CMDi, CodeInjection, PathTraversal, SSTI, Deser,
+            #         SSRF, OpenRedirect, LDAP, XXE, NoSQL, XSS, HeaderInject
+            if self.jinject_scanner and file_path.suffix.lower() in {
+                '.py', '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'
+            }:
+                try:
+                    ji_findings = self.jinject_scanner.scan_file(file_path)
+                    findings.extend(ji_findings)
+                except Exception as e:
+                    print(f"[!] jinject error on {file_path.name}: {e}")
+
+            # ── Layer 1: Comprehensive scanner (secondary) ────────────────────
             if self.comprehensive_scanner and file_path.suffix in ['.py', '.js', '.jsx', '.ts', '.tsx']:
                 try:
                     file_findings = self.comprehensive_scanner.scan_file(file_path)
                     findings.extend(file_findings)
-                except:
-                    pass
-            
-            # Language-specific scanners (fallback)
+                except Exception as e:
+                    print(f"[!] ComprehensiveScanner error on {file_path.name}: {e}")
+
+            # ── Layer 2: Language-specific scanners (tertiary) ────────────────
             if file_path.suffix == '.py' and self.python_scanner:
                 try:
                     file_findings = self.python_scanner.scan_file(file_path)
                     findings.extend(file_findings)
-                except:
-                    pass
+                except Exception as e:
+                    print(f"[!] PythonScanner error on {file_path.name}: {e}")
             elif file_path.suffix in ['.js', '.jsx', '.ts', '.tsx'] and self.js_scanner:
                 try:
                     file_findings = self.js_scanner.scan_file(file_path)
                     findings.extend(file_findings)
-                except:
-                    pass
-            
+                except Exception as e:
+                    print(f"[!] JSScanner error on {file_path.name}: {e}")
+            elif file_path.suffix == '.java' and self.java_scanner:
+                try:
+                    file_findings = self.java_scanner.scan_file(file_path)
+                    findings.extend(file_findings)
+                except Exception as e:
+                    print(f"[!] JavaScanner error on {file_path.name}: {e}")
+
             # Taint analysis for Python files
             if TAINT_AVAILABLE and run_taint_analysis and file_path.suffix == '.py':
                 try:
                     taint_findings = run_taint_analysis(file_path)
                     findings.extend(taint_findings)
-                except:
-                    pass
+                except Exception:
+                    pass  # Taint analysis is optional, silence errors
             
             # Context-aware analysis for Python files
             if CONTEXT_AVAILABLE and run_context_analysis and file_path.suffix == '.py':
                 try:
                     context_findings = run_context_analysis(file_path)
                     findings.extend(context_findings)
-                except:
-                    pass
+                except Exception:
+                    pass  # Context analysis is optional
             
             # Entropy-based secret detection
             if self.entropy_scanner:
                 try:
                     entropy_findings = self.entropy_scanner.scan_file(file_path)
                     findings.extend(entropy_findings)
-                except:
-                    pass
+                except Exception:
+                    pass  # Entropy scanning is optional
             
             # OWASP Top 10 scanners (comprehensive coverage)
             if self.owasp_scanners:
@@ -333,26 +546,34 @@ class ScanOrchestrator:
                                     except:
                                         finding['remediation'] = finding.get('recommendation', '')
                             findings.extend(owasp_findings)
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            print(f"[!] OWASP {category} scanner error on {file_path.name}: {e}")
 
-            # ML-based scoring — uses ±5-line context window
-            if self.ml_classifier and findings:
-                try:
-                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as _f:
-                        file_lines = _f.readlines()
-                except Exception:
-                    file_lines = []
+            # Context window extraction — ±60 lines gives the taint tracer
+            # enough room to see user-input sources (e.g. request.args.get()
+            # at the top of a route handler) even for large functions.
+            _CONTEXT_RADIUS = 60
+            try:
+                with open(file_path, 'r', encoding='utf-8', errors='ignore') as _cf:
+                    file_lines = _cf.readlines()
+            except Exception:
+                file_lines = []
 
-                for finding in findings:
+            for finding in findings:
+                # Always attach a context_window to every finding
+                if not finding.get('context_window'):
                     line_num = finding.get('line_number', 0)
                     if line_num and file_lines:
-                        start = max(0, line_num - 6)
-                        end   = min(len(file_lines), line_num + 5)
-                        code_snippet = ''.join(file_lines[start:end])
-                    else:
-                        code_snippet = finding.get('line_content', '')
+                        start = max(0, line_num - _CONTEXT_RADIUS - 1)
+                        end   = min(len(file_lines), line_num + _CONTEXT_RADIUS)
+                        finding['context_window'] = ''.join(file_lines[start:end])
+                    elif finding.get('line_content'):
+                        finding['context_window'] = finding['line_content']
 
+            # ML-based scoring — uses the same context window
+            if self.ml_classifier and findings:
+                for finding in findings:
+                    code_snippet = finding.get('context_window', '')
                     if not code_snippet.strip():
                         continue
                     try:
@@ -382,40 +603,62 @@ class ScanOrchestrator:
         if not self.dependency_parser or not self.cve_matcher:
             print("[!] SCA scanner not available")
             return
-        
+
+        import time as _time
+        SCA_PHASE_TIMEOUT = 180  # 3-minute hard ceiling for the entire SCA phase
+
         project_path = Path(self.project_path)
         print(f"[*] Scanning dependencies in {project_path}")
-        
-        # Check for dependency files (also search subdirectories)
+
+        # Directories that are never user-written source and can contain
+        # thousands of nested package.json / requirements.txt files.
+        _SKIP_DIRS = {
+            'node_modules', '.git', '__pycache__', '.venv', 'venv',
+            'dist', 'build', '.tox', '.eggs', 'site-packages',
+            '.mypy_cache', '.pytest_cache',
+        }
+
         dep_files = []
-        for pattern in ['requirements.txt', 'package.json', 'pom.xml', 'Pipfile', 'poetry.lock', 'yarn.lock']:
+        for pattern in ['requirements.txt', 'package.json', 'pom.xml',
+                         'Pipfile', 'poetry.lock', 'yarn.lock']:
             for dep_path in project_path.rglob(pattern):
+                # Skip files whose path passes through an excluded directory
+                if any(part in _SKIP_DIRS for part in dep_path.parts):
+                    continue
                 dep_files.append(dep_path)
-        
+
         if not dep_files:
-            print("[!] No dependency files found")
+            print("[!] No dependency files found (excluded node_modules/build dirs)")
             return
-        
-        print(f"[*] Found {len(dep_files)} dependency files")
-        
+
+        print(f"[*] Found {len(dep_files)} dependency files (node_modules excluded)")
+
         total_vulns = 0
-        for dep_path in dep_files:
+        sca_start = _time.time()
+
+        for idx, dep_path in enumerate(dep_files, 1):
+            elapsed = _time.time() - sca_start
+            if elapsed >= SCA_PHASE_TIMEOUT:
+                print(f"[!] SCA phase time limit ({SCA_PHASE_TIMEOUT}s) reached after "
+                      f"{idx - 1}/{len(dep_files)} files – moving to next phase")
+                break
+
             try:
                 print(f"[*] Parsing {dep_path.name}...")
                 dependencies = self.dependency_parser.parse(dep_path)
                 print(f"[*] Found {len(dependencies)} dependencies in {dep_path.name}")
-                
+
                 if dependencies:
                     vulnerabilities = self.cve_matcher.match(dependencies)
                     print(f"[+] Found {len(vulnerabilities)} vulnerabilities in {dep_path.name}")
-                    
+
                     for vuln in vulnerabilities:
                         severity_score = self.severity_scorer.calculate_severity_score({
                             'severity': vuln.get('severity', 'MEDIUM'),
                             'owasp_category': 'A06',
                             'confidence': 'high'
                         })
-                        
+
                         finding = {
                             'rule_id': f'SCA-{vuln.get("cve_id", "UNKNOWN")}-{hash(str(dep_path)) % 100000}',
                             'line_number': 0,
@@ -426,7 +669,12 @@ class ScanOrchestrator:
                             'severity_score': severity_score,
                             'owasp_category': 'A06',
                             'owasp_category_full': 'A06:2021 - Vulnerable and Outdated Components',
-                            'description': f"Vulnerable dependency: {vuln['package']} {vuln.get('version', 'unknown')} - {vuln.get('cve_id', 'UNKNOWN')}. {vuln.get('description', '')}",
+                            'description': (
+                                f"Vulnerable dependency: {vuln['package']} "
+                                f"{vuln.get('version', 'unknown')} - "
+                                f"{vuln.get('cve_id', 'UNKNOWN')}. "
+                                f"{vuln.get('description', '')}"
+                            ),
                             'recommendation': f"Update {vuln['package']} to version {vuln.get('fixed_version', 'latest')}",
                             'cve_id': vuln.get('cve_id', 'UNKNOWN'),
                             'package': vuln['package'],
@@ -435,21 +683,22 @@ class ScanOrchestrator:
                             'exploitability': 'high',
                             'scan_type': 'SCA'
                         }
-                        
+
                         # Add remediation
                         try:
                             remediation = self.remediation_fetcher.get_comprehensive_remediation(finding)
                             finding['remediation'] = remediation
-                        except:
+                        except Exception:
                             finding['remediation'] = f"Update {vuln['package']} to a secure version"
-                        
+
                         self.findings.append(finding)
                         total_vulns += 1
-                        
+
             except Exception as e:
                 print(f"[!] Error scanning {dep_path}: {e}")
-        
-        print(f"[+] SCA scan complete: {total_vulns} dependency vulnerabilities found")
+
+        print(f"[+] SCA scan complete: {total_vulns} dependency vulnerabilities found "
+              f"in {_time.time() - sca_start:.1f}s")
     
     def _run_config_scan(self):
         """Run configuration and secrets scanning."""
@@ -485,10 +734,9 @@ class ScanOrchestrator:
         print(f"[+] Config scan complete: {secrets_count} secrets, {config_count} misconfigurations")
     
     def _post_process_findings(self):
-        """Post-process findings: map to OWASP, assess risk."""
+        """Post-process findings: map to OWASP, assess risk, deduplicate, group."""
         # Ensure all findings have OWASP category
         for finding in self.findings:
-            # If OWASP category not set, try to infer from type
             if 'owasp_category' not in finding or not finding.get('owasp_category') or finding.get('owasp_category') == 'UNKNOWN':
                 finding_type = finding.get('type', '').lower()
                 if 'sql' in finding_type or 'injection' in finding_type or 'command' in finding_type or 'nosql' in finding_type:
@@ -516,7 +764,7 @@ class ScanOrchestrator:
                 elif 'dependency' in finding_type or 'cve' in finding_type or 'vulnerable' in finding_type or 'sca' in finding_type.lower():
                     finding['owasp_category'] = 'A06'
                 else:
-                    finding['owasp_category'] = 'A04'  # Default to insecure design
+                    finding['owasp_category'] = 'A04'
         
         # Map to OWASP categories
         self.findings = [self.owasp_mapper.map_finding(f) for f in self.findings]
@@ -525,8 +773,6 @@ class ScanOrchestrator:
         for finding in self.findings:
             if 'severity_score' not in finding:
                 finding['severity_score'] = self.severity_scorer.calculate_severity_score(finding)
-            # Avoid expensive online remediation calls for every finding to keep
-            # post‑processing fast; prefer existing recommendation text.
             if 'remediation' not in finding:
                 finding['remediation'] = finding.get(
                     'recommendation',
@@ -536,14 +782,55 @@ class ScanOrchestrator:
         # Assess risk
         self.findings = self.risk_engine.assess_findings(self.findings)
 
-        # Deduplicate findings — same (file, line, owasp_category) from multiple
-        # scanners produces noisy duplicates; keep the highest severity_score.
+        # ═══════════════════════════════════════════════════════════════
+        # EXPOSURE-TIER RISK MULTIPLIER
+        # A SQLi in a public HTTP handler is far more dangerous than the
+        # same pattern in an internal background job or CLI script.
+        # Multipliers adjust severity_score without changing severity label.
+        # ═══════════════════════════════════════════════════════════════
+        _TIER_PATTERNS = {
+            "INTERNET": [
+                "/api/", "/views/", "/routes/", "/controllers/", "/handlers/",
+                "app.py", "server.py", "main.py", "wsgi.py", "asgi.py",
+                "urls.py", "router.py", "endpoint", "webhook",
+            ],
+            "INTERNAL": [
+                "/admin/", "/internal/", "/jobs/", "/tasks/", "/workers/",
+                "/cron/", "/batch/", "/management/",
+            ],
+            "CLI": [
+                "/cli/", "/scripts/", "/bin/", "__main__", "/tools/",
+                "/migrations/", "/fixtures/",
+            ],
+        }
+        _TIER_MULT = {"INTERNET": 1.3, "INTERNAL": 0.9, "CLI": 0.7, "UNKNOWN": 1.0}
+
+        def _detect_tier(fp: str) -> str:
+            fpl = fp.lower()
+            for tier, patterns in _TIER_PATTERNS.items():
+                if any(p in fpl for p in patterns):
+                    return tier
+            return "UNKNOWN"
+
+        for finding in self.findings:
+            tier = _detect_tier(finding.get("file_path", ""))
+            finding["exposure_tier"] = tier
+            raw = finding.get("severity_score", 50)
+            finding["severity_score"] = max(1, min(100, int(raw * _TIER_MULT[tier])))
+
+        # ═══════════════════════════════════════════════════════════════
+        # STAGE 1: Aggressive Deduplication
+        # Key = (file_path, line_number, normalized_vuln_type)
+        # This prevents the SAME line being reported multiple times by
+        # different scanners or overlapping regex patterns.
+        # ═══════════════════════════════════════════════════════════════
         seen: dict = {}
         for finding in self.findings:
+            vuln_type = self._normalize_vuln_type(finding)
             key = (
                 finding.get('file_path', ''),
                 finding.get('line_number', 0),
-                finding.get('owasp_category', ''),
+                vuln_type,
             )
             if key not in seen:
                 seen[key] = finding
@@ -553,13 +840,270 @@ class ScanOrchestrator:
                     seen[key] = finding
         self.findings = list(seen.values())
 
+        # ═══════════════════════════════════════════════════════════════
+        # STAGE 2: Smart Vulnerability Grouping
+        # Groups related findings so the UI can display them together:
+        #   - Same secret type + same matched value → one group
+        #   - Same policy violation across files → one group
+        #   - Same CVE across dependency files → one group
+        #   - Same code pattern in same file → one group
+        # Each finding gets: group_id, group_key, group_count
+        # ═══════════════════════════════════════════════════════════════
+        self._assign_groups()
+
         # Sort by severity score (highest first)
         self.findings.sort(key=lambda x: x.get('severity_score', 0), reverse=True)
 
-        # AI verification via Ollama (optional — skipped gracefully if daemon is not running)
-        try:
-            from core.ollama_verifier import verify_findings_with_ollama
-            self.findings = verify_findings_with_ollama(self.findings)
-        except Exception as _ollama_exc:
-            pass  # Ollama not installed or model not pulled — scan still succeeds
+        print(f"[+] Post-processing complete: {len(self.findings)} unique findings "
+              f"in {len(set(f.get('group_id', '') for f in self.findings))} groups")
 
+    @staticmethod
+    def _normalize_vuln_type(finding: dict) -> str:
+        """Normalize vulnerability type for deduplication.
+        
+        Maps all related types to a single canonical name so that e.g.
+        'hardcoded_password', 'hardcoded_secret', 'hardcoded_api_key' from
+        different scanners don't produce separate findings for the same line.
+        """
+        vuln_type = (finding.get('type') or finding.get('vuln_type') or
+                     finding.get('secret_type') or '').lower().strip()
+        
+        # Hardcoded credentials — all map to one type
+        if any(k in vuln_type for k in ['hardcoded', 'secret', 'credential', 'api_key', 'token', 'aws_key', 'private_key']):
+            return 'hardcoded_credential'
+        
+        # SQL injection variants
+        if any(k in vuln_type for k in ['sql_injection', 'sqli', 'nosql']):
+            return 'sql_injection'
+        
+        # Command injection variants
+        if any(k in vuln_type for k in ['command_injection', 'cmdi', 'os_command', 'code_injection', 'unsafe_eval']):
+            return 'code_injection'
+        
+        # XSS variants
+        if any(k in vuln_type for k in ['xss', 'cross_site_scripting', 'cross-site']):
+            return 'xss'
+        
+        # Weak crypto variants
+        if any(k in vuln_type for k in ['weak_hash', 'weak_crypto', 'weak_encryption', 'md5', 'sha1']):
+            return 'weak_crypto'
+        
+        # Deserialization variants
+        if any(k in vuln_type for k in ['deserialization', 'pickle', 'unsafe_deser']):
+            return 'unsafe_deserialization'
+        
+        # Path traversal variants
+        if any(k in vuln_type for k in ['path_traversal', 'directory_traversal', 'lfi']):
+            return 'path_traversal'
+        
+        # Misc / debug
+        if any(k in vuln_type for k in ['debug', 'debug_enabled', 'debug_mode']):
+            return 'debug_enabled'
+        
+        # Information disclosure
+        if any(k in vuln_type for k in ['info_disclosure', 'information_disclosure', 'info_leak', 'stack_trace']):
+            return 'info_disclosure'
+        
+        return vuln_type or 'unknown'
+
+    def _assign_groups(self):
+        """Assign group_id to each finding based on smart clustering.
+        
+        Grouping strategy (in priority order):
+          1. Same CVE ID → same group (SCA findings)
+          2. Same line content + same vuln type → same group (duplicate code)
+          3. Same secret type + similar match value → same group (secrets)
+          4. Same policy/vuln_type across files → same group (policy violations)
+          5. Everything else → unique group per finding
+        """
+        import hashlib
+        
+        groups: Dict[str, List[Dict]] = {}
+        
+        for finding in self.findings:
+            group_key = self._compute_group_key(finding)
+            finding['group_key'] = group_key
+            
+            if group_key not in groups:
+                # Create a deterministic group_id from the key
+                group_id = hashlib.md5(group_key.encode()).hexdigest()[:12]
+                groups[group_key] = {'id': group_id, 'members': []}
+            
+            groups[group_key]['members'].append(finding)
+        
+        # Assign group_id and group_count to each finding
+        for group_key, group_info in groups.items():
+            group_id = group_info['id']
+            count = len(group_info['members'])
+            for finding in group_info['members']:
+                finding['group_id'] = group_id
+                finding['group_count'] = count
+
+    @staticmethod
+    def _compute_group_key(finding: dict) -> str:
+        """Compute a clustering key for a finding.
+        
+        Findings with the same group key are considered related/duplicate
+        and will be displayed together in the UI.
+        """
+        vuln_type = (finding.get('type') or finding.get('vuln_type') or '').lower()
+        scan_type = (finding.get('scan_type') or '').lower()
+        
+        # ── Strategy 1: SCA — group by CVE ID ──
+        cve_id = finding.get('cve_id', '')
+        if cve_id and cve_id != 'UNKNOWN':
+            return f"cve:{cve_id}"
+        
+        # ── Strategy 2: Secrets — group by secret type + truncated value ──
+        secret_type = finding.get('secret_type', '')
+        if secret_type or any(k in vuln_type for k in ['hardcoded', 'secret', 'credential', 'api_key', 'token']):
+            # Group same secret types together (e.g., all hardcoded passwords)
+            match_val = (finding.get('match') or '')[:15]  # Truncate for privacy
+            stype = secret_type or 'secret'
+            return f"secret:{stype}:{match_val}"
+        
+        # ── Strategy 3: Policy violations — group same policy across files ──
+        policy_types = ['debug_enabled', 'debug_mode', 'cors_wildcard', 'wildcard_hosts',
+                        'ssl_verification_disabled', 'silent_exception', 'weak_permissions',
+                        'plaintext_password', 'missing_auth']
+        if vuln_type in policy_types:
+            return f"policy:{vuln_type}"
+        
+        # ── Strategy 4: Same code pattern — group by line content hash ──
+        line_content = (finding.get('line_content') or '').strip()
+        if line_content:
+            # Same exact line of code with same vuln type = same group
+            import hashlib
+            content_hash = hashlib.md5(line_content.encode()).hexdigest()[:8]
+            return f"code:{vuln_type}:{content_hash}"
+        
+        # ── Strategy 5: Fallback — unique per finding ──
+        file_path = finding.get('file_path', '')
+        line_num = finding.get('line_number', 0)
+        return f"unique:{file_path}:{line_num}:{vuln_type}"
+
+    def _run_ai_verification(self):
+        """Run Ollama AI verification on ALL findings from all phases.
+        
+        This runs AFTER all scanning phases (SAST, SCA, Config, CI/CD, IaC)
+        so every finding gets AI analysis — not just SAST findings.
+        """
+        if not self.findings:
+            print("[*] No findings to verify")
+            return
+        
+        try:
+            from core.ollama_verifier import _ensure_ollama_running, verify_findings_with_ollama
+            if _ensure_ollama_running():
+                print(f"[*] Running Ollama AI verification on {len(self.findings)} findings...")
+                self.findings = verify_findings_with_ollama(self.findings)
+                print("[+] Ollama verification complete")
+            else:
+                print("[!] Ollama not available — skipping AI verification. Start with: ollama serve")
+        except Exception as _ollama_exc:
+            print(f"[!] Ollama verification skipped: {_ollama_exc}")
+
+    def _run_cicd_scan(self):
+        """Run CI/CD pipeline scanner on configuration files."""
+        if not self.cicd_scanner:
+            print("[!] CI/CD scanner not available")
+            return
+        try:
+            cicd_findings = self.cicd_scanner.scan_directory(self.project_path)
+            if cicd_findings:
+                self.findings.extend(cicd_findings)
+                print(f"[+] CI/CD scan: {len(cicd_findings)} pipeline security issues found")
+            else:
+                print("[+] CI/CD scan: No pipeline issues found")
+        except Exception as exc:
+            print(f"[!] CI/CD scan error: {exc}")
+
+    def _run_iac_scan(self):
+        """Run Infrastructure-as-Code scanner."""
+        if not self.iac_scanner:
+            print("[!] IaC scanner not available")
+            return
+        try:
+            iac_findings = self.iac_scanner.scan_directory(self.project_path)
+            if iac_findings:
+                self.findings.extend(iac_findings)
+                print(f"[+] IaC scan: {len(iac_findings)} infrastructure issues found")
+            else:
+                print("[+] IaC scan: No infrastructure issues found")
+        except Exception as exc:
+            print(f"[!] IaC scan error: {exc}")
+
+    def _run_gnn_scan(self):
+        """Phase 7: GNN structural taint analysis.
+
+        Runs only when OWASPGUARD_GNN_ENABLED=true.
+        Findings are merged with deduplication against existing SAST results
+        so the same (file, line, vuln_type) is never reported twice.
+        """
+        if not self._gnn_enabled or scan_directory_gnn is None:
+            print("[!] GNN scanner disabled — set OWASPGUARD_GNN_ENABLED=true to enable")
+            return
+
+        try:
+            gnn_findings, meta = scan_directory_gnn(
+                self.project_path,
+                langs=self.languages,
+            )
+        except Exception as exc:
+            print(f"[!] GNN scan error: {exc}")
+            if self.components is not None:
+                raise RuntimeError("GNN component scan failed") from exc
+            return
+
+        if not gnn_findings:
+            print(f"[+] GNN scan: No findings "
+                  f"({meta.get('gnn_files_scanned', 0)} files scanned, "
+                  f"{meta.get('gnn_files_skipped', 0)} skipped)")
+            return
+
+        # ── Dedup: skip GNN finding if SAST already found same (file, line, type) ──
+        existing_keys: set[tuple] = set()
+        for f in self.findings:
+            vt = self._normalize_vuln_type(f)
+            existing_keys.add((
+                f.get("file_path", ""),
+                int(f.get("line_number", 0)),
+                vt,
+            ))
+
+        new_count = 0
+        for gf in gnn_findings:
+            vt = self._normalize_vuln_type(gf)
+            key = (gf.get("file_path", ""), int(gf.get("line_number", 0)), vt)
+            if key in existing_keys:
+                continue  # SAST already caught this — skip duplicate
+            self.findings.append(gf)
+            existing_keys.add(key)
+            new_count += 1
+
+        print(
+            f"[+] GNN scan: {new_count} new findings added "
+            f"({len(gnn_findings) - new_count} duplicates suppressed) | "
+            f"files={meta.get('gnn_files_scanned', 0)} "
+            f"skipped={meta.get('gnn_files_skipped', 0)} "
+            f"suppressed_by_threshold={meta.get('gnn_findings_suppressed', 0)} "
+            f"avg_taint={meta.get('gnn_avg_taint_score', 0.0):.3f}"
+        )
+        # Store meta on scan_stats for API visibility
+        self.scan_stats["gnn_meta"] = meta
+
+
+    def _run_cross_file_taint_scan(self):
+        """Phase 0: Run project-wide cross-file taint analysis."""
+        if not CROSS_FILE_TAINT_AVAILABLE or run_cross_file_taint is None:
+            print("[!] Cross-file taint engine not available")
+            return
+        try:
+            xfile_findings = run_cross_file_taint(self.project_path, max_files=150)
+            if xfile_findings:
+                self.findings.extend(xfile_findings)
+                print(f"[+] Cross-file taint: {len(xfile_findings)} cross-module data-flow issues found")
+            else:
+                print("[+] Cross-file taint: No cross-module vulnerabilities found")
+        except Exception as exc:
+            print(f"[!] Cross-file taint scan error: {exc}")

@@ -1,0 +1,5 @@
+{
+  "version": "2.0",
+  "num_features": 55,
+  "model_type": "lightgbm"
+}

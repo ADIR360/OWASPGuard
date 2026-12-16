@@ -18,7 +18,8 @@ class CVEFetcher:
     GITHUB_ADVISORY_API = "https://api.github.com/advisories"
     
     # Rate limiting
-    RATE_LIMIT_DELAY = 0.6  # NVD allows 5 requests per 30 seconds
+    RATE_LIMIT_DELAY = 0.3  # NVD allows 5 requests per 30 seconds
+    REQUEST_TIMEOUT = 5      # Hard per-request timeout (seconds)
     
     def __init__(self, cache_dir: str = ".cve_cache"):
         """
@@ -99,7 +100,7 @@ class CVEFetcher:
                 'resultsPerPage': 20
             }
             
-            response = self.session.get(self.NVD_API_BASE, params=params, timeout=10)
+            response = self.session.get(self.NVD_API_BASE, params=params, timeout=self.REQUEST_TIMEOUT)
             
             if response.status_code == 200:
                 data = response.json()
@@ -183,7 +184,7 @@ class CVEFetcher:
                 'per_page': 20
             }
             
-            response = self.session.get(search_url, params=params, timeout=10)
+            response = self.session.get(search_url, params=params, timeout=self.REQUEST_TIMEOUT)
             
             if response.status_code == 200:
                 data = response.json()
@@ -232,15 +233,16 @@ class CVEFetcher:
             Combined list of vulnerabilities
         """
         vulnerabilities = []
-        
-        # Fetch from NVD
+
+        # Fetch from NVD first
         nvd_cves = self.fetch_nvd_cve(package, version)
         vulnerabilities.extend(nvd_cves)
-        
-        # Fetch from GitHub Advisory
-        gh_advisories = self.fetch_github_advisory(package, ecosystem)
-        vulnerabilities.extend(gh_advisories)
-        
+
+        # Only hit GitHub Advisory if NVD returned nothing (saves ~0.6 s per dep)
+        if not nvd_cves:
+            gh_advisories = self.fetch_github_advisory(package, ecosystem)
+            vulnerabilities.extend(gh_advisories)
+
         # Deduplicate by CVE ID
         seen = set()
         unique_vulns = []
@@ -249,6 +251,6 @@ class CVEFetcher:
             if cve_id and cve_id not in seen:
                 seen.add(cve_id)
                 unique_vulns.append(vuln)
-        
+
         return unique_vulns
 
