@@ -17,7 +17,7 @@ import tempfile
 import threading
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from contextlib import asynccontextmanager
 
 import sys
@@ -41,25 +41,83 @@ for _p in [str(_inner_dir), str(_outer_dir)]:
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from core.scan_service import run_scan as run_scan_service  # noqa: E402
-try:
-    from core.fp_feedback_engine import (  # noqa: E402
-        record_fp_feedback, check_fp_pattern, get_fp_metrics,
-        compute_fingerprint, trigger_retrain_if_needed,
-        start_gnn_continuous_trainer,
-    )
-    _FP_ENGINE_AVAILABLE = True
-except Exception as _e:
-    import traceback as _tb
-    log.error("[API] FP engine import failed — metrics will show zeros: %s", _e)
-    log.debug("[API] FP engine traceback: %s", _tb.format_exc())
-    _FP_ENGINE_AVAILABLE = False
-    def record_fp_feedback(*a, **kw): pass
-    def check_fp_pattern(*a, **kw): return False, 0.0
-    def get_fp_metrics(*a, **kw): return {}
-    def compute_fingerprint(*a, **kw): return ""
-    def trigger_retrain_if_needed(*a, **kw): pass
-    def start_gnn_continuous_trainer(): pass
+# Lazy load heavy modules to avoid startup crashes on memory-constrained systems
+_scan_service = None
+_fp_engine_available = None
+
+def _get_scan_service():
+    global _scan_service
+    if _scan_service is None:
+        from core.scan_service import run_scan as _run_scan
+        _scan_service = _run_scan
+    return _scan_service
+
+def run_scan_service(*args, **kwargs):
+    """Lazy-loaded wrapper for scan service."""
+    return _get_scan_service()(*args, **kwargs)
+
+def _get_fp_engine():
+    """Lazy load FP engine to avoid startup memory issues."""
+    global _fp_engine_available
+    if _fp_engine_available is not None:
+        return _fp_engine_available
+    try:
+        from core.fp_feedback_engine import (
+            record_fp_feedback as _record_fp_feedback,
+            check_fp_pattern as _check_fp_pattern,
+            get_fp_metrics as _get_fp_metrics,
+            compute_fingerprint as _compute_fingerprint,
+            trigger_retrain_if_needed as _trigger_retrain,
+            start_gnn_continuous_trainer as _start_gnn,
+        )
+        _fp_engine_available = {
+            'available': True,
+            'record': _record_fp_feedback,
+            'check': _check_fp_pattern,
+            'metrics': _get_fp_metrics,
+            'fingerprint': _compute_fingerprint,
+            'retrain': _trigger_retrain,
+            'start_gnn': _start_gnn,
+        }
+    except Exception as _e:
+        log.warning("[API] FP engine will load on first use: %s", _e)
+        _fp_engine_available = {'available': False}
+    return _fp_engine_available
+
+_FP_ENGINE_AVAILABLE = False  # Will be set after first lazy load
+
+def record_fp_feedback(*a, **kw):
+    engine = _get_fp_engine()
+    if engine.get('available'):
+        return engine['record'](*a, **kw)
+
+def check_fp_pattern(*a, **kw):
+    engine = _get_fp_engine()
+    if engine.get('available'):
+        return engine['check'](*a, **kw)
+    return False, 0.0
+
+def get_fp_metrics(*a, **kw):
+    engine = _get_fp_engine()
+    if engine.get('available'):
+        return engine['metrics'](*a, **kw)
+    return {}
+
+def compute_fingerprint(*a, **kw):
+    engine = _get_fp_engine()
+    if engine.get('available'):
+        return engine['fingerprint'](*a, **kw)
+    return ""
+
+def trigger_retrain_if_needed(*a, **kw):
+    engine = _get_fp_engine()
+    if engine.get('available'):
+        return engine['retrain'](*a, **kw)
+
+def start_gnn_continuous_trainer():
+    engine = _get_fp_engine()
+    if engine.get('available'):
+        return engine['start_gnn']()
 from reporting.pdf_report import PDFReportGenerator  # noqa: E402
 
 from OWASPGuard.api.db import (  # noqa: E402
@@ -164,6 +222,11 @@ class ScanRequest(BaseModel):
     languages: List[str] = Field(default_factory=lambda: ["python", "javascript"])
     max_workers: int = Field(default=4, ge=1, le=32)
     use_online_cve: bool = Field(default=True)
+    components: Optional[List[Literal["sast", "sca", "secrets", "cicd", "iac", "gnn"]]] = Field(
+        default=None,
+        min_length=1,
+        description="Scanner components to run; omitted runs the full pipeline",
+    )
 
 class ScanGitHubRequest(BaseModel):
     repo_url: str = Field(..., description="GitHub repository URL")
@@ -173,6 +236,11 @@ class ScanGitHubRequest(BaseModel):
     languages: List[str] = Field(default_factory=lambda: ["python", "javascript"])
     max_workers: int = Field(default=4, ge=1, le=32)
     use_online_cve: bool = Field(default=True)
+    components: Optional[List[Literal["sast", "sca", "secrets", "cicd", "iac", "gnn"]]] = Field(
+        default=None,
+        min_length=1,
+        description="Scanner components to run; omitted runs the full pipeline",
+    )
 
 class PdfReportRequest(BaseModel):
     results: Dict[str, Any] = Field(...)
@@ -818,6 +886,16 @@ def _retry_or_fail(entry_id, error, db):
             pass
 
 
+def _defer_gnn_training():
+    """Defer GNN training to avoid startup memory issues."""
+    import time
+    time.sleep(10)  # Wait 10 seconds after server ready
+    try:
+        start_gnn_continuous_trainer()
+        log.info("[API] GNN continuous training daemon started (deferred)")
+    except Exception as _gnn_err:
+        log.warning("[API] GNN daemon failed to start: %s", _gnn_err)
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
@@ -860,14 +938,9 @@ async def lifespan(app: FastAPI):
     process_thread.start()
     log.info("[API] Scan queue workers started (enqueuer + processor)")
 
-    # Start the continuous GNN training daemon (trains from existing DB labels
-    # immediately, then every 6 hours — works even when no scans are running)
-    if _FP_ENGINE_AVAILABLE:
-        try:
-            start_gnn_continuous_trainer()
-            log.info("[API] GNN continuous training daemon started")
-        except Exception as _gnn_err:
-            log.warning("[API] GNN daemon failed to start: %s", _gnn_err)
+    # Defer GNN training to avoid memory exhaustion during startup
+    gnn_thread = threading.Thread(target=_defer_gnn_training, daemon=True, name="gnn-deferred")
+    gnn_thread.start()
 
     yield
 
@@ -2694,6 +2767,7 @@ async def scan_project(request: ScanRequest) -> dict:
             languages=request.languages,
             max_workers=request.max_workers,
             use_online_cve=request.use_online_cve,
+            components=request.components,
         )
         safe = _make_json_safe(results)
         # Persist to DB
@@ -2785,6 +2859,7 @@ async def scan_github(
                     languages=request.languages,
                     max_workers=request.max_workers,
                     use_online_cve=request.use_online_cve,
+                    components=request.components,
                 )
             except Exception as scan_exc:
                 log.warning("[scan_github] Scan failed on branch %s: %s", branch_name, scan_exc)
@@ -4711,6 +4786,12 @@ if static_dir:
         if full_path.startswith("api/"):
             from fastapi import HTTPException
             raise HTTPException(status_code=404, detail=f"API endpoint not found: /{full_path}")
+        
+        # Avoid serving index.html for missing static assets / media files
+        is_asset = (
+            full_path.startswith("assets/") or
+            any(full_path.endswith(ext) for ext in [".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2", ".ttf"])
+        )
         file_path = static_dir / full_path
         if file_path.exists() and file_path.is_file():
             suffix = file_path.suffix.lower()
@@ -4721,6 +4802,11 @@ if static_dir:
                 else {"Cache-Control": "no-cache, no-store, must-revalidate"}
             )
             return FileResponse(str(file_path), headers=headers)
+        
+        if is_asset:
+            from fastapi import HTTPException
+            raise HTTPException(status_code=404, detail="Asset not found")
+
         # SPA fallback — serve index.html for client-side routes
         return FileResponse(
             str(static_dir / "index.html"),

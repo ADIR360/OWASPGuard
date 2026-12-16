@@ -1,0 +1,55 @@
+name: OWASPGuard SAST
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  sast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: OWASPGuard/requirements.txt
+
+      - name: Install scanner dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r OWASPGuard/requirements.txt
+
+      - name: Run SAST
+        run: |
+          python OWASPGuard/cli/github_actions_scan.py \
+            --component sast \
+            --project . \
+            --output artifacts/owaspguard-results.json
+
+      - name: Store redacted SAST results
+        uses: actions/upload-artifact@v4
+        with:
+          name: owaspguard-sast
+          path: artifacts/owaspguard-results.json
+          retention-days: 7
+
+  gnn:
+    needs: sast
+    uses: ./.github/workflows/gnn.yml
+    with:
+      sast-artifact-name: owaspguard-sast
+    permissions:
+      actions: read
+      contents: read

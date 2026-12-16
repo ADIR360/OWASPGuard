@@ -3,6 +3,7 @@ import { useAuth } from './AuthContext'
 import { getApiBase, runScan, connectGitHub, getScanQueueStatus, getScanQueueHistory, forceEnqueueRepo, cancelQueueEntry, resetStuckQueueEntries } from '../api'
 import { VulnerabilityModal } from './VulnerabilityModal'
 import { useRefreshTick, RefreshIndicator } from './DataRefreshContext'
+import { ScannerPipelineSelector, SCANNER_PIPELINES } from './ScannerPipelineSelector'
 
 /* ── SVG Icons ── */
 const RepoIcon = () => (
@@ -81,6 +82,9 @@ export function RepositoriesPage() {
   const [customScanUrl, setCustomScanUrl] = useState('')
   const [customScanBranch, setCustomScanBranch] = useState('')
   const [customScanToken, setCustomScanToken] = useState('')
+  const [customScanComponents, setCustomScanComponents] = useState(
+    () => SCANNER_PIPELINES.map(({ id }) => id),
+  )
   const [scanning, setScanning] = useState(false)
   const [scanProgress, setScanProgress] = useState(0)
   const [scanPhase, setScanPhase] = useState('')
@@ -214,15 +218,14 @@ export function RepositoriesPage() {
     setError(null)
 
     // Simulated progress updates
+    const pipelineLabels = Object.fromEntries(SCANNER_PIPELINES.map(({ id, label }) => [id, label]))
     const phases = [
       { at: 5, text: 'Cloning repository...' },
-      { at: 15, text: 'Scanning for vulnerabilities...' },
-      { at: 30, text: 'Running SAST analysis...' },
-      { at: 45, text: 'Checking dependencies (SCA)...' },
-      { at: 60, text: 'Running entropy analysis...' },
-      { at: 70, text: 'Checking Docker/CI configurations...' },
-      { at: 80, text: 'AI verification in progress...' },
-      { at: 90, text: 'Generating results...' },
+      ...customScanComponents.map((component, index) => ({
+        at: 15 + index * (65 / customScanComponents.length),
+        text: `Running ${pipelineLabels[component]} scan...`,
+      })),
+      { at: 90, text: 'Verifying findings and generating results...' },
     ]
     let phaseIdx = 0
     scanTimerRef.current = setInterval(() => {
@@ -242,6 +245,7 @@ export function RepositoriesPage() {
         repoUrl: customScanUrl.trim(),
         branch: customScanBranch.trim() || undefined,
         githubToken: customScanToken.trim() || undefined,
+        components: customScanComponents,
         languages: ['python', 'javascript'],
         maxWorkers: 4,
         useOnlineCve: true,
@@ -693,6 +697,11 @@ export function RepositoriesPage() {
                 disabled={scanning}
               />
             </label>
+            <ScannerPipelineSelector
+              selectedComponents={customScanComponents}
+              onChange={setCustomScanComponents}
+              disabled={scanning}
+            />
             <label>
               <span>GitHub Token <small style={{ opacity: 0.5 }}>(private repos)</small></span>
               <input
@@ -705,7 +714,7 @@ export function RepositoriesPage() {
               />
             </label>
             <div className="repos-add-actions">
-              <button type="submit" className="repos-add-btn" disabled={scanning || !customScanUrl.trim()}>
+              <button type="submit" className="repos-add-btn" disabled={scanning || !customScanUrl.trim() || customScanComponents.length === 0}>
                 {scanning ? 'Scanning...' : 'Start Scan'}
               </button>
               <button type="button" className="repos-cancel-btn" onClick={() => setShowCustomScan(false)} disabled={scanning}>Cancel</button>

@@ -11,12 +11,15 @@ function getApiBase() {
 
 const runScan = async (apiBase, options, authToken) => {
   const base = apiBase || getApiBase()
-  const { mode, projectPath, repoUrl, branch, githubToken, scanAllBranches, languages, maxWorkers, useOnlineCve } = options
+  const { mode, projectPath, repoUrl, branch, githubToken, scanAllBranches, languages, maxWorkers, useOnlineCve, components } = options
 
   const payload = {
     languages: languages || ['python', 'javascript'],
     max_workers: maxWorkers ?? 4,
     use_online_cve: useOnlineCve !== false,
+  }
+  if (Array.isArray(components) && components.length > 0) {
+    payload.components = components
   }
 
   let url = `${base}/scan`

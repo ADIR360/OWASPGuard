@@ -26,6 +26,8 @@ wheels/
 *.egg
 reports/
 *.pdf
+# Local GitHub Actions runner output
+/artifacts/
 # Ignore scan/report JSON, not package.json or package-lock.json
 reports/*.json
 scan_results.json

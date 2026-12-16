@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { useAuth } from './AuthContext'
+import { ScannerPipelineSelector, SCANNER_PIPELINES } from './ScannerPipelineSelector'
 
 /* ── SVG Icons ── */
 const icons = {
@@ -114,7 +115,9 @@ export function ScanSourceForm({ onScan, loading }) {
   const [repoUrl, setRepoUrl] = useState('')
   const [branch, setBranch] = useState('')
   const [githubToken, setGithubToken] = useState('')
-  const [scanType, setScanType] = useState('')
+  const [selectedComponents, setSelectedComponents] = useState(
+    () => SCANNER_PIPELINES.map(({ id }) => id),
+  )
 
   const canScan = user?.role === 'ADMIN' || user?.role === 'DEVELOPER'
 
@@ -125,6 +128,7 @@ export function ScanSourceForm({ onScan, loading }) {
       repoUrl,
       branch: branch || undefined,
       githubToken: githubToken || undefined,
+      components: selectedComponents,
       languages: ['python', 'javascript'],
       maxWorkers: 4,
       useOnlineCve: true,
@@ -167,15 +171,11 @@ export function ScanSourceForm({ onScan, loading }) {
             disabled={loading}
           />
         </label>
-        <label>
-          <span>Scan Type</span>
-          <select value={scanType} onChange={(e) => setScanType(e.target.value)} disabled={loading}>
-            <option value="">Select Type</option>
-            <option value="full">Full Scan</option>
-            <option value="quick">Quick Scan</option>
-            <option value="deep">Deep Scan</option>
-          </select>
-        </label>
+        <ScannerPipelineSelector
+          selectedComponents={selectedComponents}
+          onChange={setSelectedComponents}
+          disabled={loading}
+        />
         <label>
           <span>GitHub Token <small style={{opacity:0.6}}>(private repos)</small></span>
           <input
@@ -187,7 +187,7 @@ export function ScanSourceForm({ onScan, loading }) {
             autoComplete="off"
           />
         </label>
-        <button type="submit" className="scan-run-button" disabled={loading}>
+        <button type="submit" className="scan-run-button" disabled={loading || selectedComponents.length === 0}>
           {loading ? 'Scanning...' : 'Run Scan'}
         </button>
       </form>

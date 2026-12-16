@@ -2,6 +2,7 @@
 Scan orchestrator - coordinates all scanners and manages scan workflow.
 This is the main controller for the entire scanning process.
 """
+import os
 import time
 from pathlib import Path
 from typing import List, Dict, Optional
@@ -15,6 +16,8 @@ from core.severity_scorer import SeverityScorer
 from core.remediation_fetcher import RemediationFetcher
 from core.incremental_scanner import IncrementalScanner
 from core.parallel_scanner import ParallelScanner
+
+SCAN_COMPONENTS = ("sast", "sca", "secrets", "cicd", "iac", "gnn")
 
 # Try to import taint analysis
 try:
@@ -131,7 +134,14 @@ except ImportError as e:
 class ScanOrchestrator:
     """Orchestrates the entire scanning process."""
     
-    def __init__(self, project_path: str, languages: List[str] = None, max_workers: int = 4, use_online_cve: bool = True):
+    def __init__(
+        self,
+        project_path: str,
+        languages: List[str] = None,
+        max_workers: int = 4,
+        use_online_cve: bool = True,
+        components: Optional[set[str]] = None,
+    ):
         """
         Initialize scan orchestrator.
         
@@ -140,11 +150,16 @@ class ScanOrchestrator:
             languages: List of languages to scan
             max_workers: Maximum number of worker threads
             use_online_cve: Whether to fetch CVE data from online sources
+            components: Optional subset of scanners to initialize for a component scan
         """
         self.project_path = project_path
         self.languages = languages or ['python', 'javascript']
         self.max_workers = max_workers
         self.use_online_cve = use_online_cve
+        self.components = frozenset(components) if components is not None else None
+
+        def enabled(component: str) -> bool:
+            return self.components is None or component in self.components
         
         # Initialize components
         self.file_loader = FileLoader(project_path, languages)
@@ -153,24 +168,24 @@ class ScanOrchestrator:
         self.risk_engine = RiskEngine()
         
         # Initialize scanners
-        if PythonScanner:
+        if enabled('sast') and PythonScanner:
             self.python_scanner = PythonScanner(self.rule_engine) if 'python' in self.languages else None
         else:
             self.python_scanner = None
 
-        if JavaScriptScanner:
+        if enabled('sast') and JavaScriptScanner:
             self.js_scanner = JavaScriptScanner(self.rule_engine) if 'javascript' in self.languages else None
         else:
             self.js_scanner = None
 
         # Java scanner (covers Spring Boot, Jakarta EE, Android)
-        if JavaScanner:
+        if enabled('sast') and JavaScanner:
             self.java_scanner = JavaScanner() if 'java' in self.languages else None
         else:
             self.java_scanner = None
 
         # ── jinject: PRIMARY injection/taint scanner ─────────────────────────
-        if JINJECT_AVAILABLE and OWASPGuardJinjectScanner:
+        if enabled('sast') and JINJECT_AVAILABLE and OWASPGuardJinjectScanner:
             try:
                 self.jinject_scanner = OWASPGuardJinjectScanner()
                 print("[*] jinject AST taint scanner: ACTIVE")
@@ -181,7 +196,7 @@ class ScanOrchestrator:
             self.jinject_scanner = None
 
         # Comprehensive scanner for maximum coverage
-        if ComprehensiveScanner:
+        if enabled('sast') and ComprehensiveScanner:
             try:
                 self.comprehensive_scanner = ComprehensiveScanner(self.rule_engine)
             except:
@@ -189,22 +204,22 @@ class ScanOrchestrator:
         else:
             self.comprehensive_scanner = None
         
-        if DependencyParser:
+        if enabled('sca') and DependencyParser:
             self.dependency_parser = DependencyParser()
         else:
             self.dependency_parser = None
         
-        if CVEMatcher:
+        if enabled('sca') and CVEMatcher:
             self.cve_matcher = CVEMatcher(use_online=self.use_online_cve)
         else:
             self.cve_matcher = None
         
-        if SecretsScanner:
+        if enabled('secrets') and SecretsScanner:
             self.secrets_scanner = SecretsScanner(self.rule_engine)
         else:
             self.secrets_scanner = None
         
-        if EnvScanner:
+        if enabled('secrets') and EnvScanner:
             self.env_scanner = EnvScanner(self.rule_engine)
         else:
             self.env_scanner = None
@@ -225,19 +240,19 @@ class ScanOrchestrator:
         self.parallel_scanner = ParallelScanner(max_workers=self.max_workers)
         
         # Entropy scanner
-        if ENTROPY_AVAILABLE and EntropyScanner:
+        if (enabled('sast') or enabled('secrets')) and ENTROPY_AVAILABLE and EntropyScanner:
             self.entropy_scanner = EntropyScanner()
         else:
             self.entropy_scanner = None
         
         # CI/CD scanner
-        if CICD_AVAILABLE and CICDScanner:
+        if enabled('cicd') and CICD_AVAILABLE and CICDScanner:
             self.cicd_scanner = CICDScanner()
         else:
             self.cicd_scanner = None
         
         # IaC scanner
-        if IAC_AVAILABLE and IaCScanner:
+        if enabled('iac') and IAC_AVAILABLE and IaCScanner:
             self.iac_scanner = IaCScanner()
         else:
             self.iac_scanner = None
@@ -249,7 +264,7 @@ class ScanOrchestrator:
         self.remediation_fetcher = RemediationFetcher()
         
         # Initialize OWASP Top 10 scanners
-        if OWASP_SCANNERS_AVAILABLE:
+        if enabled('sast') and OWASP_SCANNERS_AVAILABLE:
             self.owasp_scanners = {
                 'A01': AccessControlScanner() if AccessControlScanner else None,
                 'A02': CryptoScanner() if CryptoScanner else None,
@@ -265,14 +280,84 @@ class ScanOrchestrator:
             self.owasp_scanners = {}
         
         # ML Classifier
-        try:
-            from core.ml_classifier import VulnerabilityClassifier
-            self.ml_classifier = VulnerabilityClassifier()
-        except:
-            self.ml_classifier = None
+        self.ml_classifier = None
+        if enabled('sast'):
+            try:
+                from core.ml_classifier import VulnerabilityClassifier
+                self.ml_classifier = VulnerabilityClassifier()
+            except ImportError:
+                self.ml_classifier = None
 
         # GNN scanner (feature-flagged; enabled via OWASPGUARD_GNN_ENABLED=true)
-        self._gnn_enabled = GNN_AVAILABLE and GNN_ENABLED
+        self._gnn_enabled = GNN_AVAILABLE and (
+            GNN_ENABLED
+            or os.getenv("OWASPGUARD_GNN_ENABLED", "false").lower() == "true"
+            or (self.components is not None and "gnn" in self.components)
+        )
+
+    def scan_component(
+        self,
+        component: str,
+        prior_findings: Optional[List[Dict]] = None,
+    ) -> Dict:
+        """Run one scanner component without invoking the remaining pipeline stages."""
+        component_methods = {
+            'sast': self._run_sast_component,
+            'sca': self._run_sca_scan,
+            'secrets': self._run_config_scan,
+            'cicd': self._run_cicd_scan,
+            'iac': self._run_iac_scan,
+            'gnn': self._run_gnn_scan,
+        }
+        if component not in component_methods:
+            raise ValueError(f"Unsupported scan component: {component}")
+
+        if self.components is not None and component not in self.components:
+            raise ValueError(f"Component {component} was not enabled during initialization")
+        if component == 'gnn' and not self._gnn_enabled:
+            raise RuntimeError("GNN is disabled; set OWASPGUARD_GNN_ENABLED=true before running the scan")
+
+        self.findings = list(prior_findings or [])
+        start_time = time.time()
+        print(f"[*] Running {component.upper()} scan on {self.project_path}")
+        component_methods[component]()
+        self._post_process_findings()
+        self.scan_stats['scan_duration'] = time.time() - start_time
+        self.scan_stats['findings_count'] = len(self.findings)
+        return {
+            'findings': self.findings,
+            'stats': self.scan_stats,
+            'categorized': self.owasp_mapper.categorize_findings(self.findings),
+        }
+
+    def scan_components(self, components: List[str]) -> Dict:
+        """Run selected scanner components in pipeline order, then verify findings."""
+        requested = set(components)
+        if not requested:
+            raise ValueError("At least one scan component must be selected")
+        unsupported = requested.difference(SCAN_COMPONENTS)
+        if unsupported:
+            raise ValueError(f"Unsupported scan components: {', '.join(sorted(unsupported))}")
+
+        ordered_components = [component for component in SCAN_COMPONENTS if component in requested]
+        start_time = time.time()
+        prior_findings = []
+        for component in ordered_components:
+            self.scan_component(component, prior_findings=prior_findings)
+            prior_findings = self.findings
+
+        self._run_ai_verification()
+        self.scan_stats["scan_duration"] = time.time() - start_time
+        self.scan_stats["findings_count"] = len(self.findings)
+        return {
+            "findings": self.findings,
+            "stats": self.scan_stats,
+            "categorized": self.owasp_mapper.categorize_findings(self.findings),
+        }
+
+    def _run_sast_component(self) -> None:
+        self._run_cross_file_taint_scan()
+        self._run_sast_scan()
     
     def scan(self) -> Dict:
         """
@@ -966,6 +1051,8 @@ class ScanOrchestrator:
             )
         except Exception as exc:
             print(f"[!] GNN scan error: {exc}")
+            if self.components is not None:
+                raise RuntimeError("GNN component scan failed") from exc
             return
 
         if not gnn_findings:

@@ -2,7 +2,7 @@
 
 # 🛡️ OWASPGuard
 
-### AI-Powered DevSecOps Security Platform
+### Offline-first application security scanning with graph-based analysis and local AI triage
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
@@ -12,7 +12,7 @@
 [![Docker](https://img.shields.io/badge/Docker-Ready-2496ED?logo=docker&logoColor=white)](https://docker.com)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**OWASPGuard** is an enterprise-grade, AI-driven application security platform that combines **static analysis (SAST)**, **software composition analysis (SCA)**, **configuration auditing**, **CI/CD pipeline security**, and **infrastructure-as-code scanning** into a single unified platform — enhanced by **machine learning classification** and **LLM-powered false positive elimination**.
+**OWASPGuard** is an open-source application security scanner built to help developers and small teams find and triage security issues in their repositories. It combines OWASP-focused static analysis, dependency checks, configuration and secrets scanning, CI/CD and infrastructure-as-code checks, plus AI-assisted finding review. Its graph neural network analyzes code structure and data flow, while a local multi-agent AI council can review ambiguous findings. Scans and model inference are designed to run locally; optional vulnerability-data updates may use network access.
 
 [Getting Started](#-quick-start) · [Architecture](#-architecture-overview) · [Scanning Phases](#-the-6-phase-scanning-pipeline) · [AI Engine](#-ai-ml-intelligence-layer) · [API Reference](#-api-reference) · [Deployment](#-deployment)
 
@@ -24,6 +24,7 @@
 
 - [Why OWASPGuard?](#-why-owaspguard)
 - [Key Features](#-key-features)
+- [GitHub Actions](#-github-actions)
 - [Architecture Overview](#-architecture-overview)
 - [The 6-Phase Scanning Pipeline](#-the-6-phase-scanning-pipeline)
   - [Phase 1: SAST — Static Application Security Testing](#phase-1-sast--static-application-security-testing)
@@ -34,10 +35,11 @@
   - [Phase 6: Infrastructure-as-Code (IaC) Scanning](#phase-6-infrastructure-as-code-iac-scanning)
 - [AI/ML Intelligence Layer](#-aiml-intelligence-layer)
   - [ML Vulnerability Classifier](#1-ml-vulnerability-classifier-lightgbm)
-  - [HuggingFace Transformer Models](#2-huggingface-transformer-models)
-  - [Ollama AI Verifier](#3-ollama-ai-verifier-phi3mini)
-  - [Exploitability Engine](#4-exploitability-engine)
-  - [AI Security Council](#5-ai-security-council-advanced)
+  - [Graph Neural Network](#2-graph-neural-network)
+  - [HuggingFace Transformer Models](#3-huggingface-transformer-models)
+  - [Ollama AI Verifier](#4-ollama-ai-verifier-phi3mini)
+  - [Exploitability Engine](#5-exploitability-engine)
+  - [AI Security Council](#6-ai-security-council-advanced)
 - [OWASP Top 10 Coverage](#-owasp-top-10-coverage)
 - [Frontend Dashboard](#-frontend-dashboard)
 - [API Reference](#-api-reference)
@@ -80,6 +82,23 @@ Traditional SAST tools drown developers in false positives — often **60–80%*
 - **🐳 Docker Ready** — Multi-stage Dockerfile with Node.js frontend build and Python API
 - **🔄 Auto-Scan** — Background worker for scheduled repository scanning with configurable intervals
 
+## ⚙️ GitHub Actions
+
+The scanner workflows run on pushes and pull requests targeting `main`, and can also be started manually with **workflow_dispatch**. Each workflow scans the checked-out repository and uploads a redacted JSON report as a GitHub Actions artifact retained for 7 days.
+
+| Workflow | Task |
+|---|---|
+| `sast.yml` | SAST scan, followed by the GNN workflow |
+| `gnn.yml` | Standalone/manual GNN scan, or reusable GNN scan that adds findings to SAST results |
+| `sca.yml` | Dependency vulnerability scan |
+| `secrets.yml` | Secrets and environment/configuration scan |
+| `cicd.yml` | CI/CD configuration scan |
+| `iac.yml` | Infrastructure-as-code scan |
+
+The dashboard scan forms also let users select one or more scanner pipelines to run locally through the API. All pipelines are selected by default; when SAST and GNN are both selected, SAST runs first and its findings are passed to GNN. This UI path does not dispatch GitHub Actions.
+
+Reports omit source lines and matched values. Findings are report-only; a scan does not fail merely because it finds an issue. The AI analysis workflow and GNN retraining are deferred until an AI runtime and curated training data are configured.
+
 ---
 
 ## 🏗 Architecture Overview
@@ -107,10 +126,9 @@ Traditional SAST tools drown developers in false positives — often **60–80%*
 │                          │  ┌─────────────────────────────────┐ │   │
 │                          │  │     AI/ML Intelligence Layer    │ │   │
 │                          │  │                                 │ │   │
-│                          │  │  • LightGBM Classifier (50K+)  │ │   │
-│                          │  │  • HuggingFace CodeBERT        │ │   │
-│                          │  │  • Ollama Verifier (phi3:mini)  │ │   │
-│                          │  │  • Exploitability Engine        │ │   │
+│                          │  │  • LightGBM + CodeBERT          │ │   │
+│                          │  │  • Graph Neural Network         │ │   │
+│                          │  │  • Ollama Verifier              │ │   │
 │                          │  │  • AI Security Council          │ │   │
 │                          │  └─────────────────────────────────┘ │   │
 │                          │                                      │   │
@@ -226,13 +244,13 @@ Scans `.env`, `.env.local`, `config.yaml`, `settings.py` and similar files for:
 
 After all scanners complete, findings pass through multiple AI/ML layers:
 
-1. **ML Classification** — LightGBM model scores each finding (confidence 0.0–1.0)
-2. **HuggingFace Inference** — CodeBERT transformer model provides a second opinion
-3. **Ollama AI Verification** — phi3:mini individually verifies each finding with structured prompts
-4. **False Positive Suppression** — Findings with AI verdict `FALSE_POSITIVE` at ≥80% confidence are auto-suppressed
-5. **Exploitability Analysis** — AI-generated exploit scenarios, PoC code, and impact assessments
-6. **OWASP Categorization** — All findings mapped to OWASP Top 10 categories with full names
-7. **Severity Scoring** — Composite scores (0–100) combining base severity, ML confidence, and AI verdict
+1. **ML Classification** — LightGBM scores findings; CodeBERT may provide an additional classification signal
+2. **Graph Analysis** — The GCN scores findings using code-property graphs containing AST, data-flow, return-flow, and call relationships
+3. **Ollama AI Verification** — A local model reviews findings with structured prompts when configured
+4. **False Positive Triage** — Feedback-trained graph scoring and AI verdicts help identify likely false positives
+5. **Exploitability Analysis** — Optional AI-assisted context and impact analysis
+6. **OWASP Categorization** — Findings are mapped to OWASP Top 10 categories
+7. **Severity Scoring** — Findings receive severity scores using scanner and analysis signals
 
 ### Phase 5: CI/CD Pipeline Security
 
@@ -361,7 +379,13 @@ The classifier uses a **3-tier fallback** strategy:
 3. Rule-based Heuristics  →  Regex + keyword matching
 ```
 
-### 2. HuggingFace Transformer Models
+### 2. Graph Neural Network
+
+The GNN builds a **Code Property Graph** from supported source code, connecting syntax-tree structure with data-flow, return-flow, and call relationships. A Graph Convolutional Network scores findings using this context instead of relying only on isolated text patterns.
+
+The model can be retrained from labeled findings, including confirmed false-positive feedback and other available triage labels. Its score supports finding prioritization and false-positive suppression; it complements rather than replaces the rule-based scanners and other verification layers.
+
+### 3. HuggingFace Transformer Models
 
 The **`HfVulnerabilityClassifier`** wraps pre-trained code vulnerability detection models with a waterfall loading strategy:
 
@@ -376,7 +400,7 @@ The **`HfVulnerabilityClassifier`** wraps pre-trained code vulnerability detecti
 - **Inference**: CPU by default, CUDA optional (`use_cuda=True`)
 - If all models fail to load, the system gracefully falls through to LightGBM/heuristic
 
-### 3. Ollama AI Verifier (phi3:mini)
+### 4. Ollama AI Verifier (phi3:mini)
 
 The **`ollama_verifier`** performs **per-finding AI verification** — each vulnerability is individually analyzed by the phi3:mini LLM:
 
@@ -410,7 +434,7 @@ For each finding:
 | Safety cap | 100 findings max per scan |
 | FP suppression threshold | ≥ 0.80 AI confidence |
 
-### 4. Exploitability Engine
+### 5. Exploitability Engine
 
 The **`ExploitabilityEngine`** generates AI-driven exploit analysis for confirmed vulnerabilities:
 
@@ -428,7 +452,7 @@ For each finding, the engine produces:
 
 The engine maintains exploit templates for common vulnerability types as knowledge-base hints, then uses LLM (Ollama) to generate **context-specific** exploits that account for the actual code patterns, frameworks, and data flows present in the scanned code.
 
-### 5. AI Security Council (Advanced)
+### 6. AI Security Council (Advanced)
 
 The **`ai-sast-platform`** module implements a **5-agent adversarial debate system** for ambiguous findings — findings where ML confidence falls in the uncertain range:
 
@@ -652,7 +676,7 @@ OWASPGuard includes an **automatic schema migration** system (`_migrate_missing_
 ### 1. Clone and Install
 
 ```bash
-git clone https://github.com/yourusername/OWASPGuard.git
+git clone https://github.com/ADIR360/OWASPGuard.git
 cd OWASPGuard
 
 # Backend dependencies
