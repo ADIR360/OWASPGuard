@@ -52,6 +52,7 @@ GNN_STAT_FIELDS = frozenset({
     "gnn_findings_deduplicated",
     "gnn_findings_suppressed",
     "gnn_filter_candidates_count",
+    "gnn_code_findings_suppressed",
     "gnn_semgrep_findings_suppressed",
     "gnn_avg_taint_score",
     "gnn_total_elapsed_ms",
@@ -60,6 +61,7 @@ GNN_STAT_FIELDS = frozenset({
 })
 SUPPRESSED_FINDING_FIELDS = frozenset({
     "rule_id",
+    "scan_type",
     "file_path",
     "line_number",
     "cwe",
@@ -145,6 +147,11 @@ def run_component(
         raise ValueError(f"Unsupported scan component: {component}")
     if component == "gnn":
         os.environ["OWASPGUARD_GNN_ENABLED"] = "true"
+        if prior_findings is not None:
+            prior_findings = [
+                {**finding, "scan_type": finding.get("scan_type") or "SAST"}
+                for finding in prior_findings
+            ]
 
     from core.orchestrator import ScanOrchestrator
 

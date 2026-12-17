@@ -20,6 +20,13 @@ from core.parallel_scanner import ParallelScanner
 from scanners.semgrep_scanner import SemgrepScanner
 
 SCAN_COMPONENTS = ("sast", "sca", "secrets", "cicd", "iac", "gnn")
+GNN_FILTERABLE_SCAN_TYPES = frozenset({
+    "SAST",
+    "SEMGREP",
+    "CONTEXT",
+    "TAINT",
+    "XFILE_TAINT",
+})
 
 # Try to import taint analysis
 try:
@@ -1065,8 +1072,8 @@ class ScanOrchestrator:
         """Phase 7: GNN structural taint analysis.
 
         Runs only when OWASPGUARD_GNN_ENABLED=true.
-        Low-confidence GNN assessments suppress only Semgrep findings on the
-        same file and taint path with a matching CWE or vulnerability type.
+        Low-confidence GNN assessments suppress code findings on the same file
+        and taint path with a matching CWE or vulnerability type.
         GNN findings are then merged with deduplication.
         """
         self.gnn_findings = []
@@ -1088,11 +1095,15 @@ class ScanOrchestrator:
 
         self.gnn_findings = gnn_findings
         filter_candidates = meta.pop("gnn_filter_candidates", [])
-        self.gnn_filtered_findings = self._filter_low_confidence_semgrep_findings(
+        self.gnn_filtered_findings = self._filter_low_confidence_code_findings(
             filter_candidates
         )
         meta["gnn_filter_candidates_count"] = len(filter_candidates)
-        meta["gnn_semgrep_findings_suppressed"] = len(self.gnn_filtered_findings)
+        meta["gnn_code_findings_suppressed"] = len(self.gnn_filtered_findings)
+        meta["gnn_semgrep_findings_suppressed"] = sum(
+            finding.get("scan_type") == "SEMGREP"
+            for finding in self.gnn_filtered_findings
+        )
         self.scan_stats["gnn_meta"] = meta
         if not gnn_findings:
             meta["gnn_findings_added"] = 0
@@ -1100,7 +1111,8 @@ class ScanOrchestrator:
             print(f"[+] GNN scan: No findings "
                   f"({meta.get('gnn_files_scanned', 0)} files scanned, "
                   f"{meta.get('gnn_files_skipped', 0)} skipped); "
-                  f"suppressed {len(self.gnn_filtered_findings)} low-confidence Semgrep findings")
+                  f"suppressed {len(self.gnn_filtered_findings)} low-confidence code findings "
+                  f"({meta['gnn_semgrep_findings_suppressed']} Semgrep)")
             return
 
         # ── Dedup: skip GNN finding if SAST already found same (file, line, type) ──
@@ -1131,7 +1143,8 @@ class ScanOrchestrator:
             f"files={meta.get('gnn_files_scanned', 0)} "
             f"skipped={meta.get('gnn_files_skipped', 0)} "
             f"suppressed_by_threshold={meta.get('gnn_findings_suppressed', 0)} "
-            f"semgrep_suppressed={len(self.gnn_filtered_findings)} "
+            f"code_findings_suppressed={len(self.gnn_filtered_findings)} "
+            f"semgrep_suppressed={meta['gnn_semgrep_findings_suppressed']} "
             f"avg_taint={meta.get('gnn_avg_taint_score', 0.0):.3f}"
         )
 
@@ -1146,7 +1159,7 @@ class ScanOrchestrator:
             finding_path = Path(self.project_path) / finding_path
         return str(finding_path.resolve())
 
-    def _filter_low_confidence_semgrep_findings(
+    def _filter_low_confidence_code_findings(
         self,
         candidates: List[Dict],
     ) -> List[Dict]:
@@ -1178,7 +1191,8 @@ class ScanOrchestrator:
         retained_findings: List[Dict] = []
         suppressed_findings: List[Dict] = []
         for finding in self.findings:
-            if str(finding.get("scan_type", "")).upper() != "SEMGREP":
+            scan_type = str(finding.get("scan_type", "")).upper()
+            if scan_type not in GNN_FILTERABLE_SCAN_TYPES:
                 retained_findings.append(finding)
                 continue
 
@@ -1209,6 +1223,7 @@ class ScanOrchestrator:
             match_basis = "cwe" if cwe == candidate_cwe else "vulnerability_type"
             suppressed_findings.append({
                 "rule_id": finding.get("rule_id", ""),
+                "scan_type": scan_type,
                 "file_path": finding.get("file_path", ""),
                 "line_number": line_number,
                 "cwe": cwe,

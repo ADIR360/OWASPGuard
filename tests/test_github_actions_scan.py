@@ -60,6 +60,7 @@ def test_sanitize_report_keeps_cwe_and_gnn_run_metadata():
                     "gnn_findings_emitted": 2,
                     "gnn_findings_added": 1,
                     "gnn_findings_deduplicated": 1,
+                    "gnn_code_findings_suppressed": 1,
                     "gnn_semgrep_findings_suppressed": 1,
                     "gnn_model_version": "gcn-learned-v4",
                     "gnn_learned_model_loaded": True,
@@ -80,6 +81,7 @@ def test_sanitize_report_keeps_cwe_and_gnn_run_metadata():
             "suppressed_findings": [
                 {
                     "rule_id": "semgrep.sql",
+                    "scan_type": "SEMGREP",
                     "file_path": "app.py",
                     "line_number": 8,
                     "cwe": "CWE-89",
@@ -100,6 +102,7 @@ def test_sanitize_report_keeps_cwe_and_gnn_run_metadata():
         "gnn_findings_emitted": 2,
         "gnn_findings_added": 1,
         "gnn_findings_deduplicated": 1,
+        "gnn_code_findings_suppressed": 1,
         "gnn_semgrep_findings_suppressed": 1,
         "gnn_model_version": "gcn-learned-v4",
         "gnn_learned_model_loaded": True,
@@ -114,6 +117,7 @@ def test_sanitize_report_keeps_cwe_and_gnn_run_metadata():
     assert report["suppressed_findings"] == [
         {
             "rule_id": "semgrep.sql",
+            "scan_type": "SEMGREP",
             "file_path": "app.py",
             "line_number": 8,
             "cwe": "CWE-89",
@@ -173,18 +177,18 @@ def test_gnn_action_report_contains_only_gnn_findings(tmp_path, monkeypatch):
     results = github_actions_scan.run_component(
         "gnn",
         tmp_path,
-        prior_findings=[{"scan_type": "SAST", "rule_id": "SAST-1"}],
+        prior_findings=[{"rule_id": "SAST-1"}],
     )
 
     assert results["findings"] == [{"scan_type": "GNN", "cwe": "CWE-89"}]
     assert results["combined_findings"] == [
-        {"scan_type": "SAST", "rule_id": "SAST-1"},
+        {"rule_id": "SAST-1", "scan_type": "SAST"},
         {"scan_type": "GNN", "cwe": "CWE-89"},
     ]
     assert results["stats"]["findings_count"] == 1
 
 
-def test_gnn_suppresses_only_matching_low_confidence_semgrep_findings(tmp_path, monkeypatch):
+def test_gnn_suppresses_matching_low_confidence_code_findings_only(tmp_path, monkeypatch):
     from core import orchestrator
 
     source_file = tmp_path / "app.py"
@@ -257,17 +261,27 @@ def test_gnn_suppresses_only_matching_low_confidence_semgrep_findings(tmp_path, 
                 "cwe": "CWE-89",
                 "severity": "HIGH",
             },
+            {
+                "scan_type": "SECRETS",
+                "rule_id": "secret.sql-like",
+                "file_path": str(source_file),
+                "line_number": 1,
+                "type": "sql_injection",
+                "cwe": "CWE-89",
+                "severity": "HIGH",
+            },
         ],
     )
 
     assert {finding["rule_id"] for finding in result["findings"]} == {
         "semgrep.xss",
         "semgrep.other-line",
-        "owasp.sql",
+        "secret.sql-like",
     }
     assert result["suppressed_findings"] == [
         {
             "rule_id": "semgrep.sql",
+            "scan_type": "SEMGREP",
             "file_path": str(source_file),
             "line_number": 1,
             "cwe": "CWE-704",
@@ -279,8 +293,24 @@ def test_gnn_suppresses_only_matching_low_confidence_semgrep_findings(tmp_path, 
             "gnn_filter_sink_line": 2,
             "gnn_filter_confidence": 0.42,
             "gnn_filter_threshold": 0.65,
-        }
+        },
+        {
+            "rule_id": "owasp.sql",
+            "scan_type": "SAST",
+            "file_path": str(source_file),
+            "line_number": 1,
+            "cwe": "CWE-89",
+            "severity": "HIGH",
+            "gnn_filter_status": "suppressed_low_confidence",
+            "gnn_filter_match_basis": "cwe",
+            "gnn_filter_cwe": "CWE-89",
+            "gnn_filter_vuln_type": "sql_injection",
+            "gnn_filter_sink_line": 2,
+            "gnn_filter_confidence": 0.42,
+            "gnn_filter_threshold": 0.65,
+        },
     ]
+    assert result["stats"]["gnn_meta"]["gnn_code_findings_suppressed"] == 2
     assert result["stats"]["gnn_meta"]["gnn_semgrep_findings_suppressed"] == 1
 
 

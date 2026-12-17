@@ -215,8 +215,9 @@ jobs:
                       f"{meta.get('gnn_findings_deduplicated', 0)}; "
                       f"findings suppressed by threshold: "
                       f"{meta.get('gnn_findings_suppressed', 0)}; "
-                      f"low-confidence Semgrep findings filtered: "
-                      f"{meta.get('gnn_semgrep_findings_suppressed', 0)}.",
+                      f"low-confidence code findings filtered: "
+                      f"{meta.get('gnn_code_findings_suppressed', 0)} "
+                      f"(Semgrep: {meta.get('gnn_semgrep_findings_suppressed', 0)}).",
                   ])
                   combined_findings = report.get("combined_findings")
                   if isinstance(combined_findings, list):
