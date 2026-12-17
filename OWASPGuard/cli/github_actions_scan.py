@@ -21,6 +21,8 @@ FINDING_FIELDS = frozenset({
     "severity_score",
     "owasp_category",
     "owasp_category_full",
+    "cwe",
+    "cwe_id",
     "file_path",
     "line_number",
     "scan_type",
@@ -32,12 +34,23 @@ FINDING_FIELDS = frozenset({
     "gnn_model",
     "recommendation",
 })
-STAT_FIELDS = frozenset({"files_scanned", "findings_count", "scan_duration"})
+STAT_FIELDS = frozenset({
+    "files_scanned",
+    "findings_count",
+    "scan_duration",
+    "osv_update_status",
+})
 GNN_STAT_FIELDS = frozenset({
     "gnn_files_scanned",
     "gnn_files_skipped",
+    "gnn_findings_emitted",
+    "gnn_findings_added",
+    "gnn_findings_deduplicated",
     "gnn_findings_suppressed",
     "gnn_avg_taint_score",
+    "gnn_total_elapsed_ms",
+    "gnn_model_version",
+    "gnn_learned_model_loaded",
 })
 
 
@@ -98,7 +111,13 @@ def run_component(
         use_online_cve=True,
         components={component},
     )
-    return orchestrator.scan_component(component, prior_findings=prior_findings)
+    results = orchestrator.scan_component(component, prior_findings=prior_findings)
+    if component == "gnn":
+        results = dict(results)
+        results["findings"] = list(orchestrator.gnn_findings)
+        results["stats"] = dict(results.get("stats", {}))
+        results["stats"]["findings_count"] = len(results["findings"])
+    return results
 
 
 def main() -> None:

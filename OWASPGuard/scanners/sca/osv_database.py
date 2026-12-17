@@ -36,21 +36,13 @@ class OSVDatabase:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self.update_status: Dict[str, Dict[str, str]] = {}
         self._initialize_db()
 
-        # Auto-populate OSV database on first use to improve SCA coverage.
-        # This can take several minutes but greatly increases detection of
-        # real-world CVEs across dependencies.
-        try:
-            stats = self.get_statistics()
-            total = stats.get("total_vulnerabilities", 0)
-            if total == 0:
-                print("[*] OSV database empty – downloading vulnerability data (one-time, may take several minutes)...")
-                # Default ecosystems: PyPI, npm, Maven
-                self.update_from_osv(force=True)
-        except Exception:
-            # If OSV update fails for any reason, continue with an empty DB
-            pass
+        total = self.get_statistics().get("total_vulnerabilities", 0)
+        if total == 0:
+            print("[*] OSV database empty — downloading vulnerability data (may take several minutes)...")
+        self.update_from_osv(force=total == 0)
     
     def _initialize_db(self):
         """Create database schema with indexes"""
@@ -108,12 +100,21 @@ class OSVDatabase:
         if ecosystems is None:
             ecosystems = ['PyPI', 'npm', 'Maven']
         
+        self.update_status = {}
         base_url = "https://osv-vulnerabilities.storage.googleapis.com"
         
         for ecosystem in ecosystems:
             # Check if update needed
-            if not force and not self.needs_update(ecosystem):
+            if not force and not self.needs_update(ecosystem, max_age_days=1):
                 print(f"[*] {ecosystem} database is up to date, skipping...")
+                row = self.conn.execute(
+                    "SELECT value FROM metadata WHERE key = ?",
+                    (f"last_update_{ecosystem}",),
+                ).fetchone()
+                status = {"status": "current"}
+                if row and row["value"]:
+                    status["updated_at"] = row["value"]
+                self.update_status[ecosystem] = status
                 continue
             
             print(f"[*] Updating {ecosystem} vulnerabilities...")
@@ -125,13 +126,26 @@ class OSVDatabase:
                 
                 if response.status_code == 200:
                     self._process_osv_bundle(ecosystem, response.content)
-                    self._update_metadata(f"last_update_{ecosystem}", 
-                                         datetime.now().isoformat())
+                    updated_at = datetime.now().isoformat()
+                    self._update_metadata(f"last_update_{ecosystem}", updated_at)
+                    self.update_status[ecosystem] = {
+                        "status": "updated",
+                        "updated_at": updated_at,
+                    }
                     print(f"[+] {ecosystem} update complete")
                 else:
-                    print(f"[!] Failed to download {ecosystem}: {response.status_code}")
+                    error = f"HTTP {response.status_code}"
+                    self.update_status[ecosystem] = {
+                        "status": "failed",
+                        "error": error,
+                    }
+                    print(f"[!] Failed to download {ecosystem}: {error}")
             
             except Exception as e:
+                self.update_status[ecosystem] = {
+                    "status": "failed",
+                    "error": type(e).__name__,
+                }
                 print(f"[!] Error updating {ecosystem}: {e}")
     
     def _process_osv_bundle(self, ecosystem: str, zip_data: bytes):
@@ -384,7 +398,7 @@ class OSVDatabase:
         ''', (key, value, datetime.now()))
         self.conn.commit()
     
-    def needs_update(self, ecosystem: str, max_age_days: int = 7) -> bool:
+    def needs_update(self, ecosystem: str, max_age_days: int = 1) -> bool:
         """Check if ecosystem data needs updating"""
         cursor = self.conn.cursor()
         cursor.execute('''

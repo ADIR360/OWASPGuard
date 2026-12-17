@@ -84,20 +84,46 @@ Traditional SAST tools drown developers in false positives — often **60–80%*
 
 ## ⚙️ GitHub Actions
 
-The scanner workflows run on pushes and pull requests targeting `main`, and can also be started manually with **workflow_dispatch**. Each workflow scans the checked-out repository and uploads a redacted JSON report as a GitHub Actions artifact retained for 7 days.
+The component workflows run on pushes and pull requests targeting `main`, and can also be started manually with **workflow_dispatch**. Each scans only the repository that owns the workflow. Reports are uploaded to GitHub Actions artifact storage for 7 days; they are not saved to the OWASPGuard application database.
 
 | Workflow | Task |
 |---|---|
 | `sast.yml` | SAST scan, followed by the GNN workflow |
-| `gnn.yml` | Standalone/manual GNN scan, or reusable GNN scan that adds findings to SAST results |
+| `gnn.yml` | Standalone/manual GNN scan, or reusable GNN scan that uses SAST findings as context |
 | `sca.yml` | Dependency vulnerability scan |
 | `secrets.yml` | Secrets and environment/configuration scan |
 | `cicd.yml` | CI/CD configuration scan |
 | `iac.yml` | Infrastructure-as-code scan |
+| `daily_security_scan.yml` | Daily/manual all-component scan of this repository |
+| `reusable_repository_scan.yml` | Reusable all-component workflow for target repositories |
+
+`daily_security_scan.yml` runs all six components once per day at 02:17 UTC, or manually. GNN follows SAST and reports its model, files analyzed, findings emitted, and duplicates suppressed in the workflow summary. SCA checks the OSV feed when its local database is empty or more than one day old. The scanner code and checked-in CWE mappings are fetched from the configured `scanner_ref` on every run; CWE data is not downloaded from MITRE at runtime.
+
+To schedule another connected repository, add this caller workflow to that repository as `.github/workflows/owaspguard-scan.yml`. Each target repository needs its own caller; merely connecting it in the OWASPGuard UI does not create a GitHub Actions workflow there.
+
+```yaml
+name: OWASPGuard daily scan
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    uses: ADIR360/OWASPGuard/.github/workflows/reusable_repository_scan.yml@main
+    with:
+      scanner_ref: main
+```
+
+The reusable workflow checks out the target repository and the current OWASPGuard scanner/rules, then uploads redacted JSON reports for 7 days. A summary with findings counts, OSV refresh status, and GNN telemetry is also shown on the Actions run page. If the OWASPGuard scanner repository is private, configure a read-only target-repository secret and pass it under `jobs.scan.secrets.scanner_repo_token`.
 
 The dashboard scan forms also let users select one or more scanner pipelines to run locally through the API. All pipelines are selected by default; when SAST and GNN are both selected, SAST runs first and its findings are passed to GNN. This UI path does not dispatch GitHub Actions.
 
-Reports omit source lines and matched values. Findings are report-only; a scan does not fail merely because it finds an issue. The AI analysis workflow and GNN retraining are deferred until an AI runtime and curated training data are configured.
+The API also has a separate local scheduler for registered repositories. It runs only while the API server is running, defaults to an 8-hour interval, and persists results in its configured database (SQLite at `OWASPGuard/api/owaspguard.db` unless `DATABASE_URL` overrides it). It currently skips unchanged commits and does not enable GNN by default. Running it alongside scheduled GitHub Actions can therefore duplicate some scans. Reports omit source lines and matched values. Findings are report-only; a scan does not fail merely because it finds an issue. The AI analysis workflow and GNN retraining are deferred until an AI runtime and curated training data are configured.
 
 ---
 

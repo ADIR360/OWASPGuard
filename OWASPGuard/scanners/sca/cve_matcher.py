@@ -133,7 +133,7 @@ class CVEMatcher:
                             'source': 'osv_db'
                         })
                 except Exception as e:
-                    pass  # Fallback to other sources
+                    print(f"[!] OSV query failed for {package}: {e}")
             
             # Fetch from online sources ONLY if OSV + local db found nothing,
             # and only with a hard wall-clock deadline so a single slow NVD
