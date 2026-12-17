@@ -1,0 +1,16 @@
+name: OWASPGuard daily scan
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  scan:
+    uses: ./.github/workflows/reusable_repository_scan.yml
+    with:
+      scanner_ref: ${{ github.ref_name }}

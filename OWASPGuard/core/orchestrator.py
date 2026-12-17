@@ -226,6 +226,7 @@ class ScanOrchestrator:
         
         # Results storage
         self.findings: List[Dict] = []
+        self.gnn_findings: List[Dict] = []
         self.scan_stats = {
             'files_scanned': 0,
             'findings_count': 0,
