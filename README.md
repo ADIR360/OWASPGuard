@@ -86,7 +86,7 @@ Traditional SAST tools drown developers in false positives — often **60–80%*
 
 ## ⚙️ GitHub Actions
 
-The component-specific workflows still run on pushes and pull requests targeting `main`, and can also be started manually; each scans the repository that owns that workflow. The scheduled `daily_security_scan.yml` workflow instead discovers every active GitHub repository connected in OWASPGuard, then scans each repository in its own GitHub Actions job. It no longer limits the scheduled run to scanning OWASPGuard itself. Reports are uploaded to GitHub Actions artifact storage for 7 days; they are not saved to the OWASPGuard application database.
+The component-specific workflows run on pushes and pull requests targeting `main`, and can also be started manually; each scans the repository that owns that workflow and uploads a redacted JSON artifact retained for 7 days. The scheduled `daily_security_scan.yml` workflow instead discovers every active GitHub repository connected in OWASPGuard, then scans each repository in its own GitHub Actions job. Reports are stored as Actions artifacts, not in the OWASPGuard application database.
 
 | Workflow | Task |
 |---|---|
