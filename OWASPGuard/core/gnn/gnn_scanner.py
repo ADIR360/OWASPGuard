@@ -166,11 +166,6 @@ def scan_file_gnn(
 
     # ── Lazy-load learned model (once per process) ───────────────────────────
     _load_learned_model()
-    meta["gnn_model"] = (
-        f"gcn-learned-v{_learned_model_epoch}"
-        if _learned_model is not None
-        else "deterministic-v1"
-    )
 
     # ── Skip guard ──────────────────────────────────────────────────────────
     skip, reason = should_skip_gnn(file_path)
@@ -382,12 +377,6 @@ def scan_directory_gnn(
         agg_meta["gnn_avg_taint_score"] = round(
             sum(taint_scores) / len(taint_scores), 3
         )
-    agg_meta["gnn_learned_model_loaded"] = _learned_model is not None
-    agg_meta["gnn_model_version"] = (
-        f"gcn-learned-v{_learned_model_epoch}"
-        if _learned_model is not None
-        else "deterministic-v1"
-    )
 
     log.info("[GNN] Directory scan done — %d findings from %d files",
              len(all_findings), agg_meta["gnn_files_scanned"])

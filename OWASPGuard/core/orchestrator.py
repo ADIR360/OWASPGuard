@@ -322,8 +322,6 @@ class ScanOrchestrator:
         start_time = time.time()
         print(f"[*] Running {component.upper()} scan on {self.project_path}")
         component_methods[component]()
-        if component == 'sca' and self.cve_matcher and self.cve_matcher.osv_db:
-            self.scan_stats["osv_update_status"] = self.cve_matcher.osv_db.update_status
         self._post_process_findings()
         self.scan_stats['scan_duration'] = time.time() - start_time
         self.scan_stats['findings_count'] = len(self.findings)
@@ -1047,7 +1045,6 @@ class ScanOrchestrator:
             print("[!] GNN scanner disabled — set OWASPGUARD_GNN_ENABLED=true to enable")
             return
 
-        self.gnn_findings = []
         try:
             gnn_findings, meta = scan_directory_gnn(
                 self.project_path,
@@ -1059,11 +1056,7 @@ class ScanOrchestrator:
                 raise RuntimeError("GNN component scan failed") from exc
             return
 
-        self.gnn_findings = gnn_findings
-        self.scan_stats["gnn_meta"] = meta
         if not gnn_findings:
-            meta["gnn_findings_added"] = 0
-            meta["gnn_findings_deduplicated"] = 0
             print(f"[+] GNN scan: No findings "
                   f"({meta.get('gnn_files_scanned', 0)} files scanned, "
                   f"{meta.get('gnn_files_skipped', 0)} skipped)")
@@ -1089,8 +1082,6 @@ class ScanOrchestrator:
             existing_keys.add(key)
             new_count += 1
 
-        meta["gnn_findings_added"] = new_count
-        meta["gnn_findings_deduplicated"] = len(gnn_findings) - new_count
         print(
             f"[+] GNN scan: {new_count} new findings added "
             f"({len(gnn_findings) - new_count} duplicates suppressed) | "
@@ -1099,6 +1090,10 @@ class ScanOrchestrator:
             f"suppressed_by_threshold={meta.get('gnn_findings_suppressed', 0)} "
             f"avg_taint={meta.get('gnn_avg_taint_score', 0.0):.3f}"
         )
+        # Store meta on scan_stats for API visibility
+        self.scan_stats["gnn_meta"] = meta
+
+
     def _run_cross_file_taint_scan(self):
         """Phase 0: Run project-wide cross-file taint analysis."""
         if not CROSS_FILE_TAINT_AVAILABLE or run_cross_file_taint is None:

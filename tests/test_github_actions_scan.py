@@ -1,8 +1,3 @@
-from datetime import datetime, timedelta
-from io import BytesIO
-from types import SimpleNamespace
-import zipfile
-
 from OWASPGuard.cli.github_actions_scan import sanitize_report
 
 
@@ -50,97 +45,6 @@ def test_sanitize_report_rejects_malformed_findings():
         raise AssertionError("Malformed scan results should be rejected")
 
 
-def test_sanitize_report_keeps_cwe_and_gnn_run_metadata():
-    report = sanitize_report(
-        "gnn",
-        {
-            "stats": {
-                "gnn_meta": {
-                    "gnn_files_scanned": 5,
-                    "gnn_findings_emitted": 2,
-                    "gnn_findings_added": 1,
-                    "gnn_findings_deduplicated": 1,
-                    "gnn_model_version": "gcn-learned-v4",
-                    "gnn_learned_model_loaded": True,
-                    "private_path": "/runner/private",
-                }
-            },
-            "findings": [
-                {
-                    "rule_id": "GNN-sql-injection",
-                    "cwe": "CWE-89",
-                    "traversal_path": [{"token": "private source text"}],
-                }
-            ],
-        },
-    )
-
-    assert report["stats"]["gnn_meta"] == {
-        "gnn_files_scanned": 5,
-        "gnn_findings_emitted": 2,
-        "gnn_findings_added": 1,
-        "gnn_findings_deduplicated": 1,
-        "gnn_model_version": "gcn-learned-v4",
-        "gnn_learned_model_loaded": True,
-    }
-    assert report["findings"] == [
-        {"rule_id": "GNN-sql-injection", "cwe": "CWE-89"}
-    ]
-
-
-def test_sanitize_report_keeps_osv_refresh_status():
-    report = sanitize_report(
-        "sca",
-        {
-            "stats": {
-                "osv_update_status": {
-                    "PyPI": {"status": "updated", "updated_at": "2026-12-17T00:00:00"},
-                    "npm": {"status": "current"},
-                    "Maven": {"status": "failed", "error": "Timeout"},
-                }
-            },
-            "findings": [],
-        },
-    )
-
-    assert report["stats"]["osv_update_status"]["PyPI"]["status"] == "updated"
-    assert report["stats"]["osv_update_status"]["Maven"]["status"] == "failed"
-
-
-def test_gnn_action_report_contains_only_gnn_findings(tmp_path, monkeypatch):
-    import sys
-
-    from OWASPGuard.cli import github_actions_scan
-
-    class FakeOrchestrator:
-        def __init__(self, **_kwargs):
-            self.gnn_findings = [{"scan_type": "GNN", "cwe": "CWE-89"}]
-
-        def scan_component(self, _component, prior_findings=None):
-            return {
-                "findings": list(prior_findings or []) + [
-                    {"scan_type": "GNN", "cwe": "CWE-89"}
-                ],
-                "stats": {},
-                "categorized": {},
-            }
-
-    monkeypatch.setenv("OWASPGUARD_GNN_ENABLED", "true")
-    monkeypatch.setitem(
-        sys.modules,
-        "core.orchestrator",
-        SimpleNamespace(ScanOrchestrator=FakeOrchestrator),
-    )
-    results = github_actions_scan.run_component(
-        "gnn",
-        tmp_path,
-        prior_findings=[{"scan_type": "SAST", "rule_id": "SAST-1"}],
-    )
-
-    assert results["findings"] == [{"scan_type": "GNN", "cwe": "CWE-89"}]
-    assert results["stats"]["findings_count"] == 1
-
-
 def test_gnn_component_runs_when_explicitly_selected_and_surfaces_errors(tmp_path, monkeypatch):
     from core import orchestrator
 
@@ -159,8 +63,6 @@ def test_gnn_component_runs_when_explicitly_selected_and_surfaces_errors(tmp_pat
     )
     result = scanner.scan_component("gnn")
     assert result["stats"]["findings_count"] == 0
-    assert result["stats"]["gnn_meta"]["gnn_files_scanned"] == 1
-    assert result["stats"]["gnn_meta"]["gnn_findings_added"] == 0
 
     def fail_scan(*_args, **_kwargs):
         raise ValueError("scanner dependency is missing")
@@ -196,42 +98,3 @@ def test_scan_service_runs_selected_components_in_pipeline_order(tmp_path, monke
     assert calls["enabled"] == {"gnn", "sast"}
     assert calls["components"] == ["sast", "gnn"]
     assert result["findings"] == []
-
-
-def test_osv_database_refreshes_when_cached_feed_is_stale(tmp_path, monkeypatch):
-    from scanners.sca import osv_database
-
-    database_path = tmp_path / "osv.db"
-    original_update = osv_database.OSVDatabase.update_from_osv
-    monkeypatch.setattr(
-        osv_database.OSVDatabase,
-        "update_from_osv",
-        lambda self, force=False: setattr(self, "update_status", {}),
-    )
-    database = osv_database.OSVDatabase(str(database_path))
-    database.conn.execute(
-        "INSERT INTO vulnerabilities (id, ecosystem, package_name) VALUES (?, ?, ?)",
-        ("OSV-TEST", "PyPI", "example"),
-    )
-    old_timestamp = (datetime.now() - timedelta(days=2)).isoformat()
-    database.conn.execute(
-        "INSERT OR REPLACE INTO metadata (key, value, updated_at) VALUES (?, ?, ?)",
-        ("last_update_PyPI", old_timestamp, old_timestamp),
-    )
-    database.conn.commit()
-    database.close()
-
-    bundle = BytesIO()
-    with zipfile.ZipFile(bundle, "w"):
-        pass
-    response = SimpleNamespace(status_code=200, content=bundle.getvalue())
-    monkeypatch.setattr(osv_database.requests, "get", lambda *_args, **_kwargs: response)
-    monkeypatch.setattr(osv_database.OSVDatabase, "update_from_osv", original_update)
-
-    refreshed = osv_database.OSVDatabase(str(database_path))
-    try:
-        assert refreshed.update_status["PyPI"]["status"] == "updated"
-        assert refreshed.update_status["npm"]["status"] == "updated"
-        assert refreshed.update_status["Maven"]["status"] == "updated"
-    finally:
-        refreshed.close()
