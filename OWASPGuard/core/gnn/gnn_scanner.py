@@ -158,6 +158,7 @@ def scan_file_gnn(
         "edges": 0,
         "findings_emitted": 0,
         "findings_suppressed": 0,
+        "gnn_filter_candidates": [],
         "elapsed_ms": 0,
         "gnn_model": "deterministic-v1",
     }
@@ -166,6 +167,11 @@ def scan_file_gnn(
 
     # ── Lazy-load learned model (once per process) ───────────────────────────
     _load_learned_model()
+    meta["gnn_model"] = (
+        f"gcn-learned-v{_learned_model_epoch}"
+        if _learned_model is not None
+        else "deterministic-v1"
+    )
 
     # ── Skip guard ──────────────────────────────────────────────────────────
     skip, reason = should_skip_gnn(file_path)
@@ -265,13 +271,30 @@ def scan_file_gnn(
                 sink_severity=sev,
             )
 
-        if confidence < GNN_CONFIDENCE_THRESHOLD:
-            meta["findings_suppressed"] += 1
-            continue
-
         vuln_type = sink_vuln_type(sink_cat)
         owasp = sink_owasp(sink_cat)
         cwe = sink_cwe(sink_cat)
+        if confidence < GNN_CONFIDENCE_THRESHOLD:
+            meta["findings_suppressed"] += 1
+            if cwe and line:
+                path_lines = set()
+                for node in path:
+                    try:
+                        node_line = int(node.get("line", 0))
+                    except (TypeError, ValueError):
+                        continue
+                    if node_line > 0:
+                        path_lines.add(node_line)
+                meta["gnn_filter_candidates"].append({
+                    "file_path": file_path,
+                    "line_number": int(line),
+                    "path_lines": sorted(path_lines),
+                    "cwe": cwe,
+                    "vuln_type": vuln_type,
+                    "confidence": confidence,
+                    "threshold": GNN_CONFIDENCE_THRESHOLD,
+                })
+            continue
 
         # Deduplication key — same file + line + vuln_type
         dedup_key = f"{file_path}:{line}:{vuln_type}:{token[:40]}"
@@ -344,6 +367,7 @@ def scan_directory_gnn(
         "gnn_files_skipped": 0,
         "gnn_findings_emitted": 0,
         "gnn_findings_suppressed": 0,
+        "gnn_filter_candidates": [],
         "gnn_total_elapsed_ms": 0,
         "gnn_avg_taint_score": 0.0,
         "gnn_model_version": f"gcn-learned-v{_learned_model_epoch}" if _learned_model else "deterministic-v1",
@@ -366,6 +390,7 @@ def scan_directory_gnn(
 
         agg_meta["gnn_findings_emitted"]    += meta["findings_emitted"]
         agg_meta["gnn_findings_suppressed"] += meta["findings_suppressed"]
+        agg_meta["gnn_filter_candidates"].extend(meta["gnn_filter_candidates"])
         agg_meta["gnn_total_elapsed_ms"]    += meta["elapsed_ms"]
 
         for f in findings:
@@ -377,6 +402,12 @@ def scan_directory_gnn(
         agg_meta["gnn_avg_taint_score"] = round(
             sum(taint_scores) / len(taint_scores), 3
         )
+    agg_meta["gnn_learned_model_loaded"] = _learned_model is not None
+    agg_meta["gnn_model_version"] = (
+        f"gcn-learned-v{_learned_model_epoch}"
+        if _learned_model is not None
+        else "deterministic-v1"
+    )
 
     log.info("[GNN] Directory scan done — %d findings from %d files",
              len(all_findings), agg_meta["gnn_files_scanned"])

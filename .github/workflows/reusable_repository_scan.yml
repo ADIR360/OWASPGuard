@@ -8,9 +8,32 @@ on:
         required: false
         type: string
         default: main
+      semgrep_config:
+        description: Semgrep ruleset or local configuration path
+        required: false
+        type: string
+        default: p/owasp-top-ten
+      target_repository_id:
+        description: Connected repository ID from the OWASPGuard API; zero scans the caller repository
+        required: false
+        type: number
+        default: 0
+      target_repository_name:
+        description: Full owner/repository name for the connected repository
+        required: false
+        type: string
+        default: ""
+      target_repository_url:
+        description: Canonical GitHub clone URL for the connected repository
+        required: false
+        type: string
+        default: ""
     secrets:
       scanner_repo_token:
         description: Read-only token if ADIR360/OWASPGuard is private
+        required: false
+      actions_api_key:
+        description: API key for retrieving connected repository credentials
         required: false
 
 permissions:
@@ -21,8 +44,10 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    name: Scan ${{ inputs.target_repository_name || github.repository }}
     steps:
-      - name: Checkout target repository
+      - name: Checkout caller repository
+        if: ${{ inputs.target_repository_id == 0 }}
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -54,7 +79,28 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r scanner/OWASPGuard/requirements.txt
 
+      - name: Clone connected repository
+        if: ${{ inputs.target_repository_id > 0 }}
+        env:
+          OWASPGUARD_API_BASE_URL: ${{ vars.OWASPGUARD_API_BASE_URL }}
+          OWASPGUARD_ACTIONS_API_KEY: ${{ secrets.actions_api_key }}
+          TARGET_REPOSITORY_ID: ${{ inputs.target_repository_id }}
+          TARGET_REPOSITORY_NAME: ${{ inputs.target_repository_name }}
+          TARGET_REPOSITORY_URL: ${{ inputs.target_repository_url }}
+        run: |
+          python scanner/OWASPGuard/cli/github_actions_repositories.py checkout \
+            --repository-id "$TARGET_REPOSITORY_ID" \
+            --repository-name "$TARGET_REPOSITORY_NAME" \
+            --repository-url "$TARGET_REPOSITORY_URL" \
+            --destination target
+
+      - name: Record scanned revision
+        id: target-revision
+        run: echo "sha=$(git -C target rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Run SAST
+        env:
+          OWASPGUARD_SEMGREP_CONFIG: ${{ inputs.semgrep_config }}
         run: |
           python scanner/OWASPGuard/cli/github_actions_scan.py \
             --component sast \
@@ -103,6 +149,8 @@ jobs:
         if: always()
         env:
           SCANNER_SHA: ${{ steps.scanner-revision.outputs.sha }}
+          TARGET_REPOSITORY: ${{ inputs.target_repository_name || github.repository }}
+          TARGET_SHA: ${{ steps.target-revision.outputs.sha }}
         run: |
           python - <<'PY'
           import json
@@ -113,8 +161,8 @@ jobs:
           lines = [
               "# OWASPGuard scan summary",
               "",
-              f"- Repository: `{os.environ.get('GITHUB_REPOSITORY', 'unknown')}`",
-              f"- Commit: `{os.environ.get('GITHUB_SHA', 'unknown')}`",
+              f"- Repository: `{os.environ.get('TARGET_REPOSITORY', 'unknown')}`",
+              f"- Commit: `{os.environ.get('TARGET_SHA') or 'not available'}`",
               f"- Scanner/rules commit: `{os.environ.get('SCANNER_SHA') or 'not available'}`",
               "",
               "| Component | Status | Findings | Severity counts |",
@@ -144,6 +192,14 @@ jobs:
                   f"| {component.upper()} | Complete | {len(findings)} | {severity_counts} |"
               )
 
+              if component == "sast":
+                  stats = report.get("stats", {})
+                  lines.extend([
+                      "",
+                      f"Semgrep findings: {stats.get('semgrep_findings_count', 0)}; "
+                      f"Semgrep scan errors: {stats.get('semgrep_errors_count', 0)}.",
+                  ])
+
               if component == "gnn":
                   meta = report.get("stats", {}).get("gnn_meta", {})
                   model = meta.get("gnn_model_version", "unknown")
@@ -158,8 +214,27 @@ jobs:
                       f"duplicates suppressed: "
                       f"{meta.get('gnn_findings_deduplicated', 0)}; "
                       f"findings suppressed by threshold: "
-                      f"{meta.get('gnn_findings_suppressed', 0)}.",
+                      f"{meta.get('gnn_findings_suppressed', 0)}; "
+                      f"low-confidence Semgrep findings filtered: "
+                      f"{meta.get('gnn_semgrep_findings_suppressed', 0)}.",
                   ])
+                  combined_findings = report.get("combined_findings")
+                  if isinstance(combined_findings, list):
+                      combined_counts = {}
+                      for finding in combined_findings:
+                          severity = str(finding.get("severity", "UNKNOWN")).upper()
+                          combined_counts[severity] = combined_counts.get(severity, 0) + 1
+                      combined_severities = ", ".join(
+                          f"{severity}: {count}"
+                          for severity, count in sorted(combined_counts.items())
+                      ) or "none"
+                      lines.extend([
+                          "",
+                          "| Final SAST + GNN | Complete | "
+                          f"{len(combined_findings)} | {combined_severities} |",
+                          f"Suppressed Semgrep findings: "
+                          f"{len(report.get('suppressed_findings', []))}.",
+                      ])
 
               if component == "sca":
                   updates = report.get("stats", {}).get("osv_update_status", {})
@@ -198,7 +273,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: owaspguard-scan-results-${{ github.run_id }}
+          name: owaspguard-scan-results-${{ github.run_id }}-${{ inputs.target_repository_id || 'self' }}
           path: artifacts/*.json
           retention-days: 7
           if-no-files-found: warn

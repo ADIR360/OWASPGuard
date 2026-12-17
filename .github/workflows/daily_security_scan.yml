@@ -1,4 +1,4 @@
-name: OWASPGuard daily scan
+name: OWASPGuard connected repository scans
 
 on:
   schedule:
@@ -10,7 +10,41 @@ permissions:
   contents: read
 
 jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      repositories: ${{ steps.discover.outputs.repositories }}
+    steps:
+      - name: Checkout OWASPGuard
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Discover active connected repositories
+        id: discover
+        env:
+          OWASPGUARD_API_BASE_URL: ${{ vars.OWASPGUARD_API_BASE_URL }}
+          OWASPGUARD_ACTIONS_API_KEY: ${{ secrets.OWASPGUARD_ACTIONS_API_KEY }}
+        run: |
+          repositories="$(python OWASPGuard/cli/github_actions_repositories.py discover)"
+          echo "repositories=$repositories" >> "$GITHUB_OUTPUT"
+
   scan:
+    needs: discover
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix: ${{ fromJSON(needs.discover.outputs.repositories) }}
+    name: Scan ${{ matrix.name }}
     uses: ./.github/workflows/reusable_repository_scan.yml
     with:
       scanner_ref: ${{ github.ref_name }}
+      target_repository_id: ${{ matrix.id }}
+      target_repository_name: ${{ matrix.name }}
+      target_repository_url: ${{ matrix.url }}
+    secrets:
+      actions_api_key: ${{ secrets.OWASPGUARD_ACTIONS_API_KEY }}
+      scanner_repo_token: ${{ secrets.scanner_repo_token }}

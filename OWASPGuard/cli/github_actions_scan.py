@@ -21,6 +21,8 @@ FINDING_FIELDS = frozenset({
     "severity_score",
     "owasp_category",
     "owasp_category_full",
+    "cwe",
+    "cwe_id",
     "file_path",
     "line_number",
     "scan_type",
@@ -32,12 +34,43 @@ FINDING_FIELDS = frozenset({
     "gnn_model",
     "recommendation",
 })
-STAT_FIELDS = frozenset({"files_scanned", "findings_count", "scan_duration"})
+STAT_FIELDS = frozenset({
+    "files_scanned",
+    "findings_count",
+    "scan_duration",
+    "osv_update_status",
+    "semgrep_findings_count",
+    "semgrep_errors_count",
+    "combined_findings_count",
+    "gnn_filtered_findings_count",
+})
 GNN_STAT_FIELDS = frozenset({
     "gnn_files_scanned",
     "gnn_files_skipped",
+    "gnn_findings_emitted",
+    "gnn_findings_added",
+    "gnn_findings_deduplicated",
     "gnn_findings_suppressed",
+    "gnn_filter_candidates_count",
+    "gnn_semgrep_findings_suppressed",
     "gnn_avg_taint_score",
+    "gnn_total_elapsed_ms",
+    "gnn_model_version",
+    "gnn_learned_model_loaded",
+})
+SUPPRESSED_FINDING_FIELDS = frozenset({
+    "rule_id",
+    "file_path",
+    "line_number",
+    "cwe",
+    "severity",
+    "gnn_filter_status",
+    "gnn_filter_match_basis",
+    "gnn_filter_cwe",
+    "gnn_filter_vuln_type",
+    "gnn_filter_sink_line",
+    "gnn_filter_confidence",
+    "gnn_filter_threshold",
 })
 
 
@@ -62,12 +95,34 @@ def sanitize_report(component: str, results: dict[str, Any]) -> dict[str, Any]:
             key: gnn_meta[key] for key in GNN_STAT_FIELDS if key in gnn_meta
         }
 
-    return {
+    report = {
         "schema_version": 1,
         "component": component,
         "stats": safe_stats,
         "findings": safe_findings,
     }
+    if component == "gnn":
+        combined_findings = results.get("combined_findings", [])
+        suppressed_findings = results.get("suppressed_findings", [])
+        if (
+            not isinstance(combined_findings, list)
+            or not all(isinstance(item, dict) for item in combined_findings)
+        ):
+            raise ValueError("Combined scan results must contain a list of finding objects")
+        if (
+            not isinstance(suppressed_findings, list)
+            or not all(isinstance(item, dict) for item in suppressed_findings)
+        ):
+            raise ValueError("Suppressed scan results must contain a list of finding objects")
+        report["combined_findings"] = [
+            {key: finding[key] for key in FINDING_FIELDS if key in finding}
+            for finding in combined_findings
+        ]
+        report["suppressed_findings"] = [
+            {key: finding[key] for key in SUPPRESSED_FINDING_FIELDS if key in finding}
+            for finding in suppressed_findings
+        ]
+    return report
 
 
 def _read_prior_findings(path: Path) -> list[dict[str, Any]]:
@@ -98,7 +153,18 @@ def run_component(
         use_online_cve=True,
         components={component},
     )
-    return orchestrator.scan_component(component, prior_findings=prior_findings)
+    results = orchestrator.scan_component(component, prior_findings=prior_findings)
+    if component == "gnn":
+        results = dict(results)
+        results["combined_findings"] = list(results.get("findings", []))
+        results["findings"] = list(orchestrator.gnn_findings)
+        results["stats"] = dict(results.get("stats", {}))
+        results["stats"]["findings_count"] = len(results["findings"])
+        results["stats"]["combined_findings_count"] = len(results["combined_findings"])
+        results["stats"]["gnn_filtered_findings_count"] = len(
+            results.get("suppressed_findings", [])
+        )
+    return results
 
 
 def main() -> None:

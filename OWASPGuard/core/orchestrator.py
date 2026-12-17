@@ -3,6 +3,7 @@ Scan orchestrator - coordinates all scanners and manages scan workflow.
 This is the main controller for the entire scanning process.
 """
 import os
+import re
 import time
 from pathlib import Path
 from typing import List, Dict, Optional
@@ -16,6 +17,7 @@ from core.severity_scorer import SeverityScorer
 from core.remediation_fetcher import RemediationFetcher
 from core.incremental_scanner import IncrementalScanner
 from core.parallel_scanner import ParallelScanner
+from scanners.semgrep_scanner import SemgrepScanner
 
 SCAN_COMPONENTS = ("sast", "sca", "secrets", "cicd", "iac", "gnn")
 
@@ -195,6 +197,8 @@ class ScanOrchestrator:
         else:
             self.jinject_scanner = None
 
+        self.semgrep_scanner = SemgrepScanner() if enabled('sast') else None
+
         # Comprehensive scanner for maximum coverage
         if enabled('sast') and ComprehensiveScanner:
             try:
@@ -227,10 +231,13 @@ class ScanOrchestrator:
         # Results storage
         self.findings: List[Dict] = []
         self.gnn_findings: List[Dict] = []
+        self.gnn_filtered_findings: List[Dict] = []
         self.scan_stats = {
             'files_scanned': 0,
             'findings_count': 0,
-            'scan_duration': 0.0
+            'scan_duration': 0.0,
+            'semgrep_findings_count': 0,
+            'semgrep_errors_count': 0,
         }
         
         # Incremental scanning (disabled by default to ensure full coverage)
@@ -322,11 +329,14 @@ class ScanOrchestrator:
         start_time = time.time()
         print(f"[*] Running {component.upper()} scan on {self.project_path}")
         component_methods[component]()
+        if component == 'sca' and self.cve_matcher and self.cve_matcher.osv_db:
+            self.scan_stats["osv_update_status"] = self.cve_matcher.osv_db.update_status
         self._post_process_findings()
         self.scan_stats['scan_duration'] = time.time() - start_time
         self.scan_stats['findings_count'] = len(self.findings)
         return {
             'findings': self.findings,
+            'suppressed_findings': list(self.gnn_filtered_findings),
             'stats': self.scan_stats,
             'categorized': self.owasp_mapper.categorize_findings(self.findings),
         }
@@ -352,6 +362,7 @@ class ScanOrchestrator:
         self.scan_stats["findings_count"] = len(self.findings)
         return {
             "findings": self.findings,
+            "suppressed_findings": list(self.gnn_filtered_findings),
             "stats": self.scan_stats,
             "categorized": self.owasp_mapper.categorize_findings(self.findings),
         }
@@ -416,6 +427,7 @@ class ScanOrchestrator:
         
         return {
             'findings': self.findings,
+            'suppressed_findings': list(self.gnn_filtered_findings),
             'stats': self.scan_stats,
             'categorized': self.owasp_mapper.categorize_findings(self.findings)
         }
@@ -459,6 +471,7 @@ class ScanOrchestrator:
                     print(f"    Sample source files: {[str(f.name) for f in source_files[:5]]}")
             except Exception:
                 pass
+            self._run_semgrep_scan()
             return
         
         print(f"[*] Scanning {len(files)} files...")
@@ -595,8 +608,22 @@ class ScanOrchestrator:
         print(f"[*] Scanning {len(files)} files...")
         all_findings = self.parallel_scanner.scan_files_parallel(files, scan_single_file)
         self.findings.extend(all_findings)
+        self._run_semgrep_scan()
 
         print(f"[+] SAST scan complete: {len(self.findings)} raw findings from {len(files)} files")
+
+    def _run_semgrep_scan(self) -> None:
+        if self.semgrep_scanner is None:
+            return
+
+        semgrep_findings = self.semgrep_scanner.scan_directory(self.project_path)
+        self.findings.extend(semgrep_findings)
+        self.scan_stats["semgrep_findings_count"] = len(semgrep_findings)
+        self.scan_stats["semgrep_errors_count"] = self.semgrep_scanner.last_errors
+        print(
+            f"[+] Semgrep scan complete: {len(semgrep_findings)} findings "
+            f"({self.semgrep_scanner.last_errors} scan errors)"
+        )
 
     
     def _run_sca_scan(self):
@@ -1038,9 +1065,12 @@ class ScanOrchestrator:
         """Phase 7: GNN structural taint analysis.
 
         Runs only when OWASPGUARD_GNN_ENABLED=true.
-        Findings are merged with deduplication against existing SAST results
-        so the same (file, line, vuln_type) is never reported twice.
+        Low-confidence GNN assessments suppress only Semgrep findings on the
+        same file and taint path with a matching CWE or vulnerability type.
+        GNN findings are then merged with deduplication.
         """
+        self.gnn_findings = []
+        self.gnn_filtered_findings = []
         if not self._gnn_enabled or scan_directory_gnn is None:
             print("[!] GNN scanner disabled — set OWASPGUARD_GNN_ENABLED=true to enable")
             return
@@ -1056,10 +1086,21 @@ class ScanOrchestrator:
                 raise RuntimeError("GNN component scan failed") from exc
             return
 
+        self.gnn_findings = gnn_findings
+        filter_candidates = meta.pop("gnn_filter_candidates", [])
+        self.gnn_filtered_findings = self._filter_low_confidence_semgrep_findings(
+            filter_candidates
+        )
+        meta["gnn_filter_candidates_count"] = len(filter_candidates)
+        meta["gnn_semgrep_findings_suppressed"] = len(self.gnn_filtered_findings)
+        self.scan_stats["gnn_meta"] = meta
         if not gnn_findings:
+            meta["gnn_findings_added"] = 0
+            meta["gnn_findings_deduplicated"] = 0
             print(f"[+] GNN scan: No findings "
                   f"({meta.get('gnn_files_scanned', 0)} files scanned, "
-                  f"{meta.get('gnn_files_skipped', 0)} skipped)")
+                  f"{meta.get('gnn_files_skipped', 0)} skipped); "
+                  f"suppressed {len(self.gnn_filtered_findings)} low-confidence Semgrep findings")
             return
 
         # ── Dedup: skip GNN finding if SAST already found same (file, line, type) ──
@@ -1082,17 +1123,107 @@ class ScanOrchestrator:
             existing_keys.add(key)
             new_count += 1
 
+        meta["gnn_findings_added"] = new_count
+        meta["gnn_findings_deduplicated"] = len(gnn_findings) - new_count
         print(
             f"[+] GNN scan: {new_count} new findings added "
             f"({len(gnn_findings) - new_count} duplicates suppressed) | "
             f"files={meta.get('gnn_files_scanned', 0)} "
             f"skipped={meta.get('gnn_files_skipped', 0)} "
             f"suppressed_by_threshold={meta.get('gnn_findings_suppressed', 0)} "
+            f"semgrep_suppressed={len(self.gnn_filtered_findings)} "
             f"avg_taint={meta.get('gnn_avg_taint_score', 0.0):.3f}"
         )
-        # Store meta on scan_stats for API visibility
-        self.scan_stats["gnn_meta"] = meta
 
+    @staticmethod
+    def _normalize_cwe_id(value: object) -> str:
+        match = re.search(r"CWE-\d+", str(value), re.IGNORECASE)
+        return match.group(0).upper() if match else ""
+
+    def _finding_path_key(self, value: object) -> str:
+        finding_path = Path(str(value))
+        if not finding_path.is_absolute():
+            finding_path = Path(self.project_path) / finding_path
+        return str(finding_path.resolve())
+
+    def _filter_low_confidence_semgrep_findings(
+        self,
+        candidates: List[Dict],
+    ) -> List[Dict]:
+        assessed_sinks: Dict[tuple[str, int], List[Dict]] = {}
+        for candidate in candidates:
+            path = candidate.get("file_path")
+            cwe = self._normalize_cwe_id(candidate.get("cwe", ""))
+            try:
+                line_number = int(candidate.get("line_number", 0))
+            except (TypeError, ValueError):
+                continue
+            if not path or not cwe or line_number < 1:
+                continue
+            assessed_lines = {line_number}
+            path_lines = candidate.get("path_lines", [])
+            if isinstance(path_lines, list):
+                for path_line in path_lines:
+                    try:
+                        parsed_line = int(path_line)
+                    except (TypeError, ValueError):
+                        continue
+                    if parsed_line > 0:
+                        assessed_lines.add(parsed_line)
+            path_key = self._finding_path_key(path)
+            for assessed_line in assessed_lines:
+                key = (path_key, assessed_line)
+                assessed_sinks.setdefault(key, []).append(candidate)
+
+        retained_findings: List[Dict] = []
+        suppressed_findings: List[Dict] = []
+        for finding in self.findings:
+            if str(finding.get("scan_type", "")).upper() != "SEMGREP":
+                retained_findings.append(finding)
+                continue
+
+            cwe = self._normalize_cwe_id(finding.get("cwe", finding.get("cwe_id", "")))
+            try:
+                line_number = int(finding.get("line_number", 0))
+            except (TypeError, ValueError):
+                line_number = 0
+            key = (self._finding_path_key(finding.get("file_path", "")), line_number)
+            finding_type = self._normalize_vuln_type(finding)
+            candidate = next(
+                (
+                    assessed
+                    for assessed in assessed_sinks.get(key, [])
+                    if cwe == self._normalize_cwe_id(assessed.get("cwe", ""))
+                    or (
+                        finding_type != "unknown"
+                        and finding_type == self._normalize_vuln_type(assessed)
+                    )
+                ),
+                None,
+            )
+            if candidate is None:
+                retained_findings.append(finding)
+                continue
+
+            candidate_cwe = self._normalize_cwe_id(candidate.get("cwe", ""))
+            match_basis = "cwe" if cwe == candidate_cwe else "vulnerability_type"
+            suppressed_findings.append({
+                "rule_id": finding.get("rule_id", ""),
+                "file_path": finding.get("file_path", ""),
+                "line_number": line_number,
+                "cwe": cwe,
+                "severity": finding.get("severity", "UNKNOWN"),
+                "gnn_filter_status": "suppressed_low_confidence",
+                "gnn_filter_match_basis": match_basis,
+                "gnn_filter_cwe": candidate_cwe,
+                "gnn_filter_vuln_type": self._normalize_vuln_type(candidate),
+                "gnn_filter_sink_line": int(candidate.get("line_number", 0)),
+                "gnn_filter_confidence": candidate.get("confidence"),
+                "gnn_filter_threshold": candidate.get("threshold"),
+            })
+
+        self.findings = retained_findings
+        return suppressed_findings
 
     def _run_cross_file_taint_scan(self):
         """Phase 0: Run project-wide cross-file taint analysis."""
