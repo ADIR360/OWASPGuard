@@ -10,8 +10,10 @@ Serves:
   - PDF report generation
 """
 import asyncio
+import hmac
 import json
 import logging
+import os
 import shutil
 import tempfile
 import threading
@@ -21,7 +23,7 @@ from typing import Any, Dict, List, Literal, Optional
 from contextlib import asynccontextmanager
 
 import sys
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Header, Depends, Query
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Header, Depends, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, StreamingResponse
@@ -1230,6 +1232,62 @@ def list_repos(
             "finding_count": finding_count,
         })
     return result
+
+
+def require_actions_api_key(
+    api_key: Optional[str] = Header(default=None, alias="X-OWASPGuard-Actions-Key"),
+) -> None:
+    expected = os.getenv("OWASPGUARD_ACTIONS_API_KEY", "")
+    if not expected:
+        raise HTTPException(status_code=503, detail="Actions repository integration is not configured")
+    if not api_key or not hmac.compare_digest(api_key, expected):
+        raise HTTPException(status_code=401, detail="Invalid Actions API key")
+
+
+@app.get("/api/actions/repositories", dependencies=[Depends(require_actions_api_key)])
+def actions_list_repositories(
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    """Return active GitHub repository metadata for the scheduled Actions scanner."""
+    response.headers["Cache-Control"] = "no-store"
+    repos = (
+        db.query(Repository)
+        .filter(Repository.active.is_(True), Repository.platform == "github")
+        .order_by(Repository.id)
+        .all()
+    )
+    return [{"id": repo.id, "name": repo.name, "url": repo.url} for repo in repos]
+
+
+@app.get(
+    "/api/actions/repositories/{repo_id}",
+    dependencies=[Depends(require_actions_api_key)],
+)
+def actions_get_repository(
+    repo_id: int,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    """Return one repository's clone credential to its isolated Actions job."""
+    response.headers["Cache-Control"] = "no-store"
+    repo = (
+        db.query(Repository)
+        .filter(
+            Repository.id == repo_id,
+            Repository.active.is_(True),
+            Repository.platform == "github",
+        )
+        .first()
+    )
+    if repo is None:
+        raise HTTPException(status_code=404, detail="Active GitHub repository not found")
+    return {
+        "id": repo.id,
+        "name": repo.name,
+        "url": repo.url,
+        "github_token": repo.github_token,
+    }
 
 
 @app.post("/api/repos")

@@ -60,16 +60,36 @@ def test_sanitize_report_keeps_cwe_and_gnn_run_metadata():
                     "gnn_findings_emitted": 2,
                     "gnn_findings_added": 1,
                     "gnn_findings_deduplicated": 1,
+                    "gnn_semgrep_findings_suppressed": 1,
                     "gnn_model_version": "gcn-learned-v4",
                     "gnn_learned_model_loaded": True,
                     "private_path": "/runner/private",
-                }
+                },
+                "semgrep_findings_count": 4,
             },
             "findings": [
                 {
                     "rule_id": "GNN-sql-injection",
                     "cwe": "CWE-89",
                     "traversal_path": [{"token": "private source text"}],
+                }
+            ],
+            "combined_findings": [
+                {"rule_id": "GNN-sql-injection", "cwe": "CWE-89", "line_content": "private"}
+            ],
+            "suppressed_findings": [
+                {
+                    "rule_id": "semgrep.sql",
+                    "file_path": "app.py",
+                    "line_number": 8,
+                    "cwe": "CWE-89",
+                    "gnn_filter_status": "suppressed_low_confidence",
+                    "gnn_filter_match_basis": "cwe",
+                    "gnn_filter_cwe": "CWE-89",
+                    "gnn_filter_vuln_type": "sql_injection",
+                    "gnn_filter_sink_line": 8,
+                    "gnn_filter_confidence": 0.4,
+                    "secret": "excluded",
                 }
             ],
         },
@@ -80,11 +100,30 @@ def test_sanitize_report_keeps_cwe_and_gnn_run_metadata():
         "gnn_findings_emitted": 2,
         "gnn_findings_added": 1,
         "gnn_findings_deduplicated": 1,
+        "gnn_semgrep_findings_suppressed": 1,
         "gnn_model_version": "gcn-learned-v4",
         "gnn_learned_model_loaded": True,
     }
+    assert report["stats"]["semgrep_findings_count"] == 4
     assert report["findings"] == [
         {"rule_id": "GNN-sql-injection", "cwe": "CWE-89"}
+    ]
+    assert report["combined_findings"] == [
+        {"rule_id": "GNN-sql-injection", "cwe": "CWE-89"}
+    ]
+    assert report["suppressed_findings"] == [
+        {
+            "rule_id": "semgrep.sql",
+            "file_path": "app.py",
+            "line_number": 8,
+            "cwe": "CWE-89",
+            "gnn_filter_status": "suppressed_low_confidence",
+            "gnn_filter_match_basis": "cwe",
+            "gnn_filter_cwe": "CWE-89",
+            "gnn_filter_vuln_type": "sql_injection",
+            "gnn_filter_sink_line": 8,
+            "gnn_filter_confidence": 0.4,
+        }
     ]
 
 
@@ -138,7 +177,111 @@ def test_gnn_action_report_contains_only_gnn_findings(tmp_path, monkeypatch):
     )
 
     assert results["findings"] == [{"scan_type": "GNN", "cwe": "CWE-89"}]
+    assert results["combined_findings"] == [
+        {"scan_type": "SAST", "rule_id": "SAST-1"},
+        {"scan_type": "GNN", "cwe": "CWE-89"},
+    ]
     assert results["stats"]["findings_count"] == 1
+
+
+def test_gnn_suppresses_only_matching_low_confidence_semgrep_findings(tmp_path, monkeypatch):
+    from core import orchestrator
+
+    source_file = tmp_path / "app.py"
+    source_file.write_text("query = build_query(user_input)\n", encoding="utf-8")
+    monkeypatch.setenv("OWASPGUARD_GNN_ENABLED", "true")
+    monkeypatch.setattr(orchestrator, "GNN_ENABLED", True)
+    monkeypatch.setattr(orchestrator, "GNN_AVAILABLE", True)
+    monkeypatch.setattr(
+        orchestrator,
+        "scan_directory_gnn",
+        lambda *_args, **_kwargs: (
+            [],
+            {
+                "gnn_files_scanned": 1,
+                "gnn_filter_candidates": [
+                    {
+                        "file_path": str(source_file),
+                        "line_number": 2,
+                        "path_lines": [1, 2],
+                        "cwe": "CWE-89",
+                        "vuln_type": "sql_injection",
+                        "confidence": 0.42,
+                        "threshold": 0.65,
+                    }
+                ],
+            },
+        ),
+    )
+
+    scanner = orchestrator.ScanOrchestrator(
+        project_path=str(tmp_path),
+        components={"gnn"},
+    )
+    result = scanner.scan_component(
+        "gnn",
+        prior_findings=[
+            {
+                "scan_type": "SEMGREP",
+                "rule_id": "semgrep.sql",
+                "file_path": str(source_file),
+                "line_number": 1,
+                "type": "sql_injection",
+                "cwe": "CWE-704",
+                "severity": "HIGH",
+            },
+            {
+                "scan_type": "SEMGREP",
+                "rule_id": "semgrep.xss",
+                "file_path": str(source_file),
+                "line_number": 1,
+                "type": "xss",
+                "cwe": "CWE-79",
+                "severity": "HIGH",
+            },
+            {
+                "scan_type": "SEMGREP",
+                "rule_id": "semgrep.other-line",
+                "file_path": str(source_file),
+                "line_number": 3,
+                "type": "sql_injection",
+                "cwe": "CWE-89",
+                "severity": "HIGH",
+            },
+            {
+                "scan_type": "SAST",
+                "rule_id": "owasp.sql",
+                "file_path": str(source_file),
+                "line_number": 1,
+                "type": "sql_injection",
+                "cwe": "CWE-89",
+                "severity": "HIGH",
+            },
+        ],
+    )
+
+    assert {finding["rule_id"] for finding in result["findings"]} == {
+        "semgrep.xss",
+        "semgrep.other-line",
+        "owasp.sql",
+    }
+    assert result["suppressed_findings"] == [
+        {
+            "rule_id": "semgrep.sql",
+            "file_path": str(source_file),
+            "line_number": 1,
+            "cwe": "CWE-704",
+            "severity": "HIGH",
+            "gnn_filter_status": "suppressed_low_confidence",
+            "gnn_filter_match_basis": "vulnerability_type",
+            "gnn_filter_cwe": "CWE-89",
+            "gnn_filter_vuln_type": "sql_injection",
+            "gnn_filter_sink_line": 2,
+            "gnn_filter_confidence": 0.42,
+            "gnn_filter_threshold": 0.65,
+        }
+    ]
+    assert result["stats"]["gnn_meta"]["gnn_semgrep_findings_suppressed"] == 1
 
 
 def test_gnn_component_runs_when_explicitly_selected_and_surfaces_errors(tmp_path, monkeypatch):

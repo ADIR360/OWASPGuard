@@ -70,6 +70,8 @@ Traditional SAST tools drown developers in false positives — often **60–80%*
 ## ✨ Key Features
 
 - **🔍 6-Phase Deep Scanning** — SAST, SCA, Config/Secrets, Post-processing, CI/CD, and IaC
+- **🔎 Layered SAST** — OWASPGuard's existing scanners run alongside Semgrep's OWASP Top 10 rules
+- **🧠 GNN Triage** — Suppresses only Semgrep findings on a GNN-reconstructed taint path with a matching CWE or vulnerability type and an explicitly low-confidence sink assessment
 - **🤖 AI False Positive Elimination** — Per-finding LLM verification using Ollama (phi3:mini, 2.2GB model)
 - **🧠 ML Classification** — LightGBM models trained on **50,000+** labeled code examples across **9 vulnerability categories**
 - **🔬 Exploitability Engine** — AI-generated Proof-of-Concept exploits, attack scenarios, and impact assessments
@@ -84,7 +86,7 @@ Traditional SAST tools drown developers in false positives — often **60–80%*
 
 ## ⚙️ GitHub Actions
 
-The component workflows run on pushes and pull requests targeting `main`, and can also be started manually with **workflow_dispatch**. Each scans only the repository that owns the workflow. Reports are uploaded to GitHub Actions artifact storage for 7 days; they are not saved to the OWASPGuard application database.
+The component-specific workflows still run on pushes and pull requests targeting `main`, and can also be started manually; each scans the repository that owns that workflow. The scheduled `daily_security_scan.yml` workflow instead discovers every active GitHub repository connected in OWASPGuard, then scans each repository in its own GitHub Actions job. It no longer limits the scheduled run to scanning OWASPGuard itself. Reports are uploaded to GitHub Actions artifact storage for 7 days; they are not saved to the OWASPGuard application database.
 
 | Workflow | Task |
 |---|---|
@@ -94,36 +96,27 @@ The component workflows run on pushes and pull requests targeting `main`, and ca
 | `secrets.yml` | Secrets and environment/configuration scan |
 | `cicd.yml` | CI/CD configuration scan |
 | `iac.yml` | Infrastructure-as-code scan |
-| `daily_security_scan.yml` | Daily/manual all-component scan of this repository |
-| `reusable_repository_scan.yml` | Reusable all-component workflow for target repositories |
+| `daily_security_scan.yml` | Daily/manual matrix scan of all active repositories connected in OWASPGuard |
+| `reusable_repository_scan.yml` | Reusable all-component workflow for one target repository |
 
-`daily_security_scan.yml` runs all six components once per day at 02:17 UTC, or manually. GNN follows SAST and reports its model, files analyzed, findings emitted, and duplicates suppressed in the workflow summary. SCA checks the OSV feed when its local database is empty or more than one day old. The scanner code and checked-in CWE mappings are fetched from the configured `scanner_ref` on every run; CWE data is not downloaded from MITRE at runtime.
+`daily_security_scan.yml` runs all six components once per day at 02:17 UTC, or manually. It discovers active GitHub repositories through a protected OWASPGuard API endpoint, then scans up to five repositories concurrently. For each repository, SAST runs OWASPGuard's existing scanners and Semgrep (`p/owasp-top-ten`), followed by GNN, SCA, secrets/configuration, CI/CD, and IaC scans. Semgrep downloads its public ruleset, while source scanning runs locally with metrics disabled. The SAST artifact retains the pre-GNN findings; the GNN artifact also contains the final combined findings and an audit list of Semgrep findings it suppressed. GNN suppresses only findings on its reconstructed taint path with a matching CWE or canonical vulnerability type when sink confidence is below threshold. Missing GNN evidence, unsupported languages, and findings without a reliable type/CWE match remain in the combined report.
 
-To schedule another connected repository, add this caller workflow to that repository as `.github/workflows/owaspguard-scan.yml`. Each target repository needs its own caller; merely connecting it in the OWASPGuard UI does not create a GitHub Actions workflow there.
+SCA checks the OSV feed when its local database is empty or more than one day old. The scanner code and checked-in CWE mappings are fetched from the configured `scanner_ref` on every run; CWE data is not downloaded from MITRE at runtime.
 
-```yaml
-name: OWASPGuard daily scan
+### Configure all-connected repository scans
 
-on:
-  schedule:
-    - cron: "17 2 * * *"
-  workflow_dispatch:
+1. Set `OWASPGUARD_ACTIONS_API_KEY` in the OWASPGuard API server environment to a long random value.
+2. In the OWASPGuard GitHub repository, add an Actions variable named `OWASPGUARD_API_BASE_URL` with the public HTTPS API base URL, ending in `/api` (for example `https://owaspguard.example.com/api`).
+3. Add a GitHub Actions secret named `OWASPGUARD_ACTIONS_API_KEY` with the same value configured on the API server.
+4. Connect repositories in the OWASPGuard UI. The workflow scans active GitHub repositories from that connected list. Public repositories can be cloned without a PAT; private repositories use the PAT already stored for that repository in OWASPGuard.
 
-permissions:
-  contents: read
+The PAT is not a workflow-dispatch input or matrix value. The workflow retrieves only the selected repository's clone credential from the protected API during that repository's job and does not print it. If the API key is missing or the API cannot be reached, discovery fails; if one repository's clone fails, the other matrix jobs continue and the overall Actions run reports failure. GitHub-hosted runners need HTTPS access to the OWASPGuard API; for a private API, configure both jobs to use a self-hosted runner with network access. GitHub matrix jobs are capped at 256 repositories; discovery fails rather than silently skipping extras. Reports are stored as per-repository GitHub Actions artifacts for 7 days, and the Actions summary shows the target repository and scanned commit.
 
-jobs:
-  scan:
-    uses: ADIR360/OWASPGuard/.github/workflows/reusable_repository_scan.yml@main
-    with:
-      scanner_ref: main
-```
-
-The reusable workflow checks out the target repository and the current OWASPGuard scanner/rules, then uploads redacted JSON reports for 7 days. A summary with findings counts, OSV refresh status, and GNN telemetry is also shown on the Actions run page. If the OWASPGuard scanner repository is private, configure a read-only target-repository secret and pass it under `jobs.scan.secrets.scanner_repo_token`.
+The reusable workflow can also be called directly from a target repository when that repo is not registered in OWASPGuard. Set `semgrep_config` to another public ruleset or a rules file in the target repository. If the OWASPGuard scanner repository is private, configure a read-only `scanner_repo_token` secret for the workflow caller.
 
 The dashboard scan forms also let users select one or more scanner pipelines to run locally through the API. All pipelines are selected by default; when SAST and GNN are both selected, SAST runs first and its findings are passed to GNN. This UI path does not dispatch GitHub Actions.
 
-The API also has a separate local scheduler for registered repositories. It runs only while the API server is running, defaults to an 8-hour interval, and persists results in its configured database (SQLite at `OWASPGuard/api/owaspguard.db` unless `DATABASE_URL` overrides it). It currently skips unchanged commits and does not enable GNN by default. Running it alongside scheduled GitHub Actions can therefore duplicate some scans. Reports omit source lines and matched values. Findings are report-only; a scan does not fail merely because it finds an issue. The AI analysis workflow and GNN retraining are deferred until an AI runtime and curated training data are configured.
+The API also has a separate local scheduler for registered repositories. It runs only while the API server is running, defaults to an 8-hour interval, and persists results in its configured database (SQLite at `OWASPGuard/api/owaspguard.db` unless `DATABASE_URL` overrides it). It currently skips unchanged commits and does not enable GNN by default, so it may duplicate work performed by scheduled GitHub Actions. Reports omit source lines and matched values. Findings are report-only; a scan does not fail merely because it finds an issue. The AI analysis workflow and GNN retraining are deferred until an AI runtime and curated training data are configured.
 
 ---
 
@@ -208,6 +201,12 @@ The **`comprehensive_scanner.py`** runs cross-language pattern matching covering
 - **Cryptographic weaknesses** — weak algorithms, hardcoded secrets, insecure random
 - **Authentication failures** — missing auth checks, weak session handling
 - **Configuration issues** — debug modes, verbose errors, permissive policies
+
+#### Semgrep
+
+`semgrep_scanner.py` runs the Semgrep CLI once per project using `p/owasp-top-ten` by default, then normalizes its JSON findings into OWASPGuard's finding format. Set `OWASPGUARD_SEMGREP_CONFIG` to choose another Semgrep ruleset or local config. The ruleset is fetched from the public Semgrep registry; metrics are disabled and source scanning stays on the machine running OWASPGuard.
+
+When GNN is enabled, only a Semgrep alert on the same file and a line in the GNN-reconstructed taint path, with a matching CWE or canonical vulnerability type, is suppressed after a below-threshold sink assessment. Suppressed findings are retained in the GNN report for review. A missing GNN match is not proof of a false positive, so unmatched findings and findings in unsupported languages are kept.
 
 ### Phase 2: SCA — Software Composition Analysis
 
@@ -407,9 +406,9 @@ The classifier uses a **3-tier fallback** strategy:
 
 ### 2. Graph Neural Network
 
-The GNN builds a **Code Property Graph** from supported source code, connecting syntax-tree structure with data-flow, return-flow, and call relationships. A Graph Convolutional Network scores findings using this context instead of relying only on isolated text patterns.
+The GNN builds a **Code Property Graph** from supported Python and JavaScript source, connecting syntax-tree structure with data-flow, return-flow, and call relationships. A Graph Convolutional Network or deterministic fallback scores tainted source-to-sink paths.
 
-The model can be retrained from labeled findings, including confirmed false-positive feedback and other available triage labels. Its score supports finding prioritization and false-positive suppression; it complements rather than replaces the rule-based scanners and other verification layers.
+For Semgrep triage, a below-threshold GNN sink assessment suppresses an alert only when it is on the reconstructed taint path in the same file and matches by CWE or canonical vulnerability type. Suppressed alerts remain in the GNN report's audit list. A missing match is not proof of a false positive, so unmatched findings and findings in unsupported languages are retained. The model can also be retrained from labeled findings, including confirmed false-positive feedback and other available triage labels.
 
 ### 3. HuggingFace Transformer Models
 
@@ -818,6 +817,7 @@ OWASPGuard/
 │   │
 │   ├── scanners/                        # All scanning modules
 │   │   ├── comprehensive_scanner.py     # Cross-language pattern scanner
+│   │   ├── semgrep_scanner.py           # Semgrep rule runner and finding adapter
 │   │   ├── cicd_scanner.py              # CI/CD pipeline scanner
 │   │   ├── iac_scanner.py               # Infrastructure-as-Code scanner
 │   │   │
