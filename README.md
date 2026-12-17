@@ -71,7 +71,7 @@ Traditional SAST tools drown developers in false positives — often **60–80%*
 
 - **🔍 6-Phase Deep Scanning** — SAST, SCA, Config/Secrets, Post-processing, CI/CD, and IaC
 - **🔎 Layered SAST** — OWASPGuard's existing scanners run alongside Semgrep's OWASP Top 10 rules
-- **🧠 GNN Triage** — Suppresses only Semgrep findings on a GNN-reconstructed taint path with a matching CWE or vulnerability type and an explicitly low-confidence sink assessment
+- **🧠 GNN Triage** — Suppresses code-scanner findings only when they match a GNN-reconstructed taint path by CWE or vulnerability type and the sink assessment is explicitly below threshold
 - **🤖 AI False Positive Elimination** — Per-finding LLM verification using Ollama (phi3:mini, 2.2GB model)
 - **🧠 ML Classification** — LightGBM models trained on **50,000+** labeled code examples across **9 vulnerability categories**
 - **🔬 Exploitability Engine** — AI-generated Proof-of-Concept exploits, attack scenarios, and impact assessments
@@ -99,7 +99,7 @@ The component-specific workflows run on pushes and pull requests targeting `main
 | `daily_security_scan.yml` | Daily/manual matrix scan of all active repositories connected in OWASPGuard |
 | `reusable_repository_scan.yml` | Reusable all-component workflow for one target repository |
 
-`daily_security_scan.yml` runs all six components once per day at 02:17 UTC, or manually. It discovers active GitHub repositories through a protected OWASPGuard API endpoint, then scans up to five repositories concurrently. For each repository, SAST runs OWASPGuard's existing scanners and Semgrep (`p/owasp-top-ten`), followed by GNN, SCA, secrets/configuration, CI/CD, and IaC scans. Semgrep downloads its public ruleset, while source scanning runs locally with metrics disabled. The SAST artifact retains the pre-GNN findings; the GNN artifact also contains the final combined findings and an audit list of Semgrep findings it suppressed. GNN suppresses only findings on its reconstructed taint path with a matching CWE or canonical vulnerability type when sink confidence is below threshold. Missing GNN evidence, unsupported languages, and findings without a reliable type/CWE match remain in the combined report.
+`daily_security_scan.yml` runs all six components once per day at 02:17 UTC, or manually. It discovers active GitHub repositories through a protected OWASPGuard API endpoint, then scans up to five repositories concurrently. For each repository, SAST runs OWASPGuard's existing scanners and Semgrep (`p/owasp-top-ten`), followed by GNN, SCA, secrets/configuration, CI/CD, and IaC scans. Semgrep downloads its public ruleset, while source scanning runs locally with metrics disabled. The SAST artifact retains the pre-GNN findings; the GNN artifact contains the final combined findings and an audit list of code findings it suppressed. GNN suppresses only code findings on its reconstructed taint path with a matching CWE or canonical vulnerability type when sink confidence is below threshold. Missing GNN evidence, unsupported languages, non-code findings, and findings without a reliable type/CWE match remain in the combined report.
 
 SCA checks the OSV feed when its local database is empty or more than one day old. The scanner code and checked-in CWE mappings are fetched from the configured `scanner_ref` on every run; CWE data is not downloaded from MITRE at runtime.
 
@@ -206,7 +206,7 @@ The **`comprehensive_scanner.py`** runs cross-language pattern matching covering
 
 `semgrep_scanner.py` runs the Semgrep CLI once per project using `p/owasp-top-ten` by default, then normalizes its JSON findings into OWASPGuard's finding format. Set `OWASPGUARD_SEMGREP_CONFIG` to choose another Semgrep ruleset or local config. The ruleset is fetched from the public Semgrep registry; metrics are disabled and source scanning stays on the machine running OWASPGuard.
 
-When GNN is enabled, only a Semgrep alert on the same file and a line in the GNN-reconstructed taint path, with a matching CWE or canonical vulnerability type, is suppressed after a below-threshold sink assessment. Suppressed findings are retained in the GNN report for review. A missing GNN match is not proof of a false positive, so unmatched findings and findings in unsupported languages are kept.
+When GNN is enabled, a code finding is suppressed only when it is on the same file and a line in the GNN-reconstructed taint path, matches by CWE or canonical vulnerability type, and has a below-threshold sink assessment. Suppressed findings are retained in the GNN report for review. A missing GNN match is not proof of a false positive, so unmatched findings, non-code findings, and findings in unsupported languages are kept.
 
 ### Phase 2: SCA — Software Composition Analysis
 
@@ -408,7 +408,7 @@ The classifier uses a **3-tier fallback** strategy:
 
 The GNN builds a **Code Property Graph** from supported Python and JavaScript source, connecting syntax-tree structure with data-flow, return-flow, and call relationships. A Graph Convolutional Network or deterministic fallback scores tainted source-to-sink paths.
 
-For Semgrep triage, a below-threshold GNN sink assessment suppresses an alert only when it is on the reconstructed taint path in the same file and matches by CWE or canonical vulnerability type. Suppressed alerts remain in the GNN report's audit list. A missing match is not proof of a false positive, so unmatched findings and findings in unsupported languages are retained. The model can also be retrained from labeled findings, including confirmed false-positive feedback and other available triage labels.
+For code-finding triage, a below-threshold GNN sink assessment suppresses a finding only when it is on the reconstructed taint path in the same file and matches by CWE or canonical vulnerability type. Suppressed findings remain in the GNN report's audit list. A missing match is not proof of a false positive, so unmatched findings, non-code findings, and findings in unsupported languages are retained. The model can also be retrained from labeled findings, including confirmed false-positive feedback and other available triage labels.
 
 ### 3. HuggingFace Transformer Models
 
